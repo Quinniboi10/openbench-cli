@@ -1,117 +1,241 @@
-# openbench
+# openbench reference and design
 
-The first release targets upstream OpenBench. Build a Rust executable named
-`openbench` with a keyboard-driven terminal interface. Keep the configuration
-and credential integrations portable across Linux, macOS, and Windows.
+[Quick start](README.md) · [Servers](#profiles-and-credentials) · [Settings](#preferences) · [Test options](#create-and-preview) · [Dashboard](#live-dashboard) · [Scripting](#scripting) · [Development](#development)
+
+The Rust CLI targets upstream OpenBench and supports MattBench. It uses the
+server's registered engine repositories. No local engine build is needed.
 
 ## Commands
 
-```sh
-openbench server add lab https://example.com
-openbench server login lab
-openbench server list
-openbench server remove lab
-openbench config
-openbench --server lab presets --engine Prelude
-openbench new
-openbench new --preset STC --base main --dev-net prelude09 --base-net prelude08
-openbench --headless new --config experiment.toml --dry-run
-openbench status --mine
-openbench status 1234 --watch
-openbench --headless status --watch --json
-openbench stop 1234
-```
+Run `openbench --help` for all commands or `openbench new --help` for test options.
 
-Create SPRT tests only. List, inspect, watch, and stop SPRT and fixed-game
-tests. Omit Tunes and DataGens from lists. Reject unsupported workloads by ID
-before attempting any modification. Stop preserves results and never deletes.
+| Task | Command |
+| --- | --- |
+| List presets for the current engine | `openbench presets` |
+| Inspect one preset | `openbench presets STC --engine Prelude` |
+| Preview a test | `openbench new --preset STC --dry-run` |
+| Review and submit a test | `openbench new --preset STC` |
+| List active and pending tests | `openbench status` |
+| List only your tests | `openbench status --mine` |
+| Inspect a test by ID | `openbench status 1234` |
+| Open the live dashboard | `openbench status --watch` |
+| Watch one test every five seconds | `openbench status 1234 --watch --interval 5` |
+| Stop a test | `openbench stop 1234` |
+
+`new` creates SPRT tests. You can list, inspect, watch, and stop both SPRT
+and fixed-game tests. Lists omit Tunes and DataGens. Looking up an unsupported
+workload by ID fails before any modification. Interactive `stop` asks for
+confirmation, then sends the server's STOP action and preserves the results.
 
 ## Profiles and credentials
 
-Use one per-user TOML file across all working directories, editable through
-`openbench config`. An experiment file applies only when explicitly supplied.
+Give each server a local name such as `lab`. The first becomes the default.
+
+| Task | Command |
+| --- | --- |
+| Add a server | `openbench server add lab https://openbench.example.org` |
+| Add another server | `openbench server add second https://other.example.org --username player` |
+| List saved servers | `openbench server list` |
+| Select a server for one command | `openbench --server lab status` |
+| Refresh credentials or recheck login requirements | `openbench server login lab` |
+| Change accounts | `openbench server login lab --username player` |
+| Forget a server | `openbench server remove lab` |
+
+Setup probes `/api/config/` without credentials, then verifies the login
+separately, even for public servers. For private servers it also checks
+authenticated access to the configuration before saving the profile.
+Use HTTPS. HTTP is allowed only on loopback.
+
+Passwords are keyed by server URL and username in Secret Service on Linux,
+Keychain on macOS, or Credential Manager on Windows. Linux needs an unlocked
+Secret Service provider. Removing a profile clears its password unless another
+profile shares it. Removing the default leaves it unset. For machines without
+a keyring, see [Scripting](#scripting).
+
+### Preferences
+
+Run `openbench config` and select **Save preferences**. One per-user TOML file
+applies across working directories. `openbench config --path` prints its
+location. On Linux it defaults to `~/.config/openbench/config.toml` under the
+usual XDG settings. Set `OPENBENCH_CONFIG` to override the full path.
 
 ```toml
 default_server = "lab"
 default_preset = "STC"
 headless = false
 
-[servers.lab]
-url = "https://example.com"
-username = "player"
-
 [git]
 remote = "origin"
+detect_base = true
+
+[display]
+color = "auto"
+refresh_interval = 10
+
+[servers.lab]
+url = "https://openbench.example.org/"
+username = "player"
+default_preset = "LTC"
 
 [engines.Prelude]
+default_preset = "STC"
 base = "main"
 ```
 
-Select the server with `--server` or the configured default. Validate the
-OpenBench installation and verify login before saving a profile. A public
-configuration response alone cannot validate credentials. Store passwords in
-the OS keyring scoped to the server URL and username. Support an environment
-credential for headless use. Keep secrets out of TOML, previews, and diagnostics.
-
 ## Create and preview
 
-1. Identify the engine from Git and the server's registered engines. Allow
-   `--engine` and warn on failed discovery. A local mirror need not be the
-   repository OpenBench uses to fetch the engine.
-2. Fetch the selected engine's test presets from the server. Apply CLI options
-   over explicit experiment settings, then the selected preset, then server
-   defaults. Resolve preset preferences from engine, server, then global
-   configuration. Warn when a higher-priority choice replaces a different
-   explicit preference. Show both sources and values for nonsecret settings.
-3. Default development to the current Git revision and base to the remote's
-   default branch unless overridden. Offer plausible intermediate branches
-   for stacked work. In headless mode warn and retain the default. Warn about
-   uncommitted changes and remote revision mismatches. Never push. Show which
-   revision the server can actually test.
-4. Resolve network names such as `prelude09` against the engine's network
-   list. Keep names visible and translate to identifiers only as needed for
-   submission. Reject unknown or ambiguous names.
-5. Resolve bench counts independently for development and base using the full
-   message of the corresponding revision. Preserve the count for worker
-   verification. Default the description to the first physical line of the
-   development message with any trailing bench declaration removed. Preserve
-   unrelated numbers and honor an explicit `--description` verbatim.
-6. In interactive mode always open the review screen. Offer pickers for
-   missing engine or preset, show resolved settings and warnings, and allow
-   editing or cancellation. Require confirmation for an unpushed revision.
-   There is no `--yes` shortcut.
+```sh
+openbench new --preset LTC --dev patch --base rewrite --priority 5
+openbench new --preset STC --dev-net prelude09 --base-net prelude08
+openbench new --preset STC --sprt -1 3 --tc 8.0+0.08 --description "Tune LMR"
+```
 
-`--dry-run` uses the same discovery, reads, resolution, and validation as
-creation. Display the resolved test and any unresolved checks. End at the
-preview, with no submit action. Never call a creation or modification endpoint,
-enqueue work, allocate workers, or change saved preferences. An authenticated
-read may require POST. Classify requests by their effect, not just HTTP method.
-Report validation failures with nonzero exit status. Server acceptance remains
-unverified until actual submission. Never retry a submission with an uncertain
-outcome.
+Interactive mode always opens the review screen before submission. A missing
+engine or preset opens a picker. In headless mode missing choices are errors.
+
+In review, use arrows or Tab to move, Enter to select, and Home
+to return to the first row. Type to filter a picker. Ctrl+U clears an editor.
+Edits apply only to this run. Choose **Submit SPRT test** to submit or
+**Finish preview** for a dry run. Esc backs out or cancels.
+
+### Experiment file
+
+`openbench new --config test.toml --dry-run` reads a file for this run only.
+Use flag names with underscores in place of hyphens.
+
+```toml
+engine = "Prelude"
+preset = "STC"
+base = "rewrite"
+dev_net = "prelude09"
+base_net = "prelude08"
+sprt = [-1.0, 3.0]
+confidence = [0.05, 0.05]
+priority = 2
+```
+
+### How settings are resolved
+
+The CLI fetches presets for the selected engine from the server. The first
+match in each row wins before review. Conflicting explicit settings produce
+a warning with both sources and values. Secrets stay out of diagnostics.
+
+| Setting | Highest to lowest priority |
+| --- | --- |
+| Preset | `--preset` → experiment file → engine → server → global preference |
+| Base branch | `--base` → experiment file → engine preference → preset → defaults |
+| Other test fields | CLI flags → experiment file → preset → defaults |
+
+- **Engine detection** matches the checkout directory and Git remote names
+  against registered engines. Use `--engine` for a mirror or ambiguous match.
+  OpenBench fetches both revisions from the registered GitHub repository.
+- **Development and base** default to the checkout and the remote's default
+  branch. Use `--dev` and `--base` to override. The CLI warns if it has to
+  infer `main` or `master`. For stacked branches, it offers intermediate
+  bases. Headless mode warns and keeps the default.
+- **Git checks** use local refs from the last fetch. The CLI never fetches or
+  pushes. It warns about changes to tracked files and mismatched revisions.
+  Uncommitted edits are excluded. Expressions like `HEAD~1` resolve to full
+  commit IDs. A possibly unpushed commit requires confirmation and goes to the
+  server by exact ID. Headless submission rejects it.
+- **Bench counts** come from each revision's own full commit message. Supply
+  `--dev-bench` or `--base-bench` for any missing count.
+- **Descriptions** default to the development commit's first line with a
+  trailing bench declaration removed. Other numbers stay intact. Use
+  `--description` for a verbatim override.
+- **Networks** require exact names such as `prelude09`. An omitted network
+  uses the default if available. Use `--base-net ''` to disable one. Unknown
+  or ambiguous names fail validation. Only the submission form uses network IDs.
+
+### Dry runs
+
+`--dry-run` uses the same form validation as submission and shows the resolved
+settings and warnings. It reads networks and presets. Private reads may require
+an authenticated POST. It never calls a write endpoint, allocates workers,
+or saves preferences. Validation errors exit nonzero.
+
+A preview cannot verify GitHub access or server acceptance. If a submission's
+outcome is uncertain, check `openbench status --mine` before retrying.
+The CLI never retries a write automatically.
 
 ## Headless and status behavior
 
-`--headless` or `headless = true` disables prompts and terminal UI. Fail with
-an actionable error when required input is missing. Explicit headless mode
-permits fully resolved submissions. Losing the terminal alone must never
-authorize a write. Confirm interactive stops and check workload type first.
+`openbench status` shows running tests followed by tests awaiting approval.
+`--mine` matches your selected profile's OpenBench username. Supply an ID to
+inspect a test even after it finishes. Unavailable statistics appear as dashes.
 
-Show running and unapproved tests by default. Group tests awaiting approval
-in the terminal. Keep the Pending state and dashes for unavailable statistics
-in plain output. Filter `--mine` by the selected profile's username.
-Show muted colors interactively, respect `NO_COLOR`, and use plain redirected
-output. Keep diagnostics on stderr. Emit one JSON value for `--json` and one
-per update for `--watch --json`. Require JSON for headless watching. Exit an
-individual watch after showing the final result.
+### Live dashboard
 
-Interactive watches track recent observations by test ID in memory. Use the
-index for the list and read settings for the selected preview. During
-inspection, poll the selected workload. Share one optional worker directory
-read across running tests to show assigned threads and estimated MNPS.
-Keep input responsive during refreshes.
-Temporary read failures should leave the previous observation visible with
-its age. Never retry a write as part of a watch.
+`openbench status --watch` keeps the selected test highlighted as rows move.
+It loads a preview once the selection settles and polls the selected workload
+during inspection. Refreshes are read-only and keep the keyboard responsive.
+If a refresh fails, the last reading and its age stay visible until the next
+successful update. The list stays usable if only the index is available.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ or `j` / `k` | Select a test |
+| Home / End | Jump to the first or last test |
+| `m` | Toggle between your tests and everyone's |
+| Enter | Inspect the selected test |
+| `g` | Cycle through LLR (SPRT only), Elo, games per second and result percentages |
+| `d` | Toggle details. Use arrows to scroll |
+| Esc | Return to the list or exit a direct watch |
+| `r` | Refresh now |
+| `q` or Ctrl+C | Quit and leave the test running |
+
+`openbench status 1234 --watch` prints the final result and exits when the
+test finishes. A test opened from the dashboard stays open until you go back.
+
+### Reading the numbers
+
+- **Workers and threads** come from one worker directory read per refresh.
+  Thread counts can differ from physical core counts. Zero workers means
+  none assigned. A dash means the reading is unavailable.
+- **MNPS** estimates millions of nodes per second. For each worker, the CLI
+  averages the displayed development and base benchmark speeds, multiplies by
+  assigned threads, then sums the contributions across the test.
+- **Graphs** keep up to 120 readings per test in memory for this watch.
+  Games per second uses the last 30 seconds or one longer interval. Fixed
+  games show an ETA once the rate is positive. The SPRT marker shows the
+  current LLR between the two decision bounds.
+
+### Scripting
+
+```sh
+openbench --headless new --preset STC --dry-run
+openbench --headless status --mine --json
+openbench --headless status 1234 --watch --json
+```
+
+**Headless mode authorizes writes without confirmation.** `--headless` or
+`headless = true` disables prompts and the terminal UI. Keep `--dry-run`
+until ready to submit. Missing required inputs produce errors. Redirecting
+input or output alone never authorizes writes.
+
+For unattended setup use `--headless`, `--username`, and `OPENBENCH_PASSWORD`.
+Supply the password through a process-scoped secret. It overrides the keyring
+and is never saved. Keep passwords out of URLs and TOML.
+
+`--json` emits an array for lists and an object for an ID. Outside an
+interactive terminal, watching requires `--json` and emits one value per
+line. Diagnostics go to stderr and errors exit nonzero. Redirected output is
+plain. Set `NO_COLOR` or `color = "never"` to disable the muted terminal colors.
+
+## Development
+
+From a local checkout, install with `cargo install --locked --path .`.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
+
+Tests use temporary Git repositories, generated credentials, and a loopback
+HTTP server. Linux also exercises the UI through pseudo-terminals. No live
+account or workers are needed.
 
 ## Acceptance checks
 
