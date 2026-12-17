@@ -1,0 +1,406 @@
+use crate::{
+    Mode,
+    config::{self, Config},
+    plain,
+};
+use anyhow::{Result, ensure};
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    Terminal,
+    backend::CrosstermBackend,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+};
+use std::{
+    io::{self, Stdout},
+    num::NonZeroU32,
+};
+
+pub const BLUE: Color = Color::Rgb(157, 191, 232);
+pub const YELLOW: Color = Color::Rgb(229, 200, 144);
+pub const GREEN: Color = Color::Rgb(166, 216, 168);
+pub const RED: Color = Color::Rgb(232, 155, 155);
+
+pub fn style(color: bool, tone: Color) -> Style {
+    if color {
+        Style::default().fg(tone)
+    } else {
+        Style::default()
+    }
+}
+
+pub struct Screen {
+    pub terminal: Terminal<CrosstermBackend<Stdout>>,
+    color: bool,
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = self.terminal.show_cursor();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+fn key() -> Result<KeyEvent> {
+    loop {
+        match event::read()? {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+                    anyhow::bail!("Cancelled");
+                }
+                return Ok(k);
+            }
+            Event::Resize(..) => return Ok(KeyEvent::from(KeyCode::Null)),
+            _ => (),
+        }
+    }
+}
+
+fn columns(area: Rect) -> [Rect; 3] {
+    Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .areas(area)
+}
+
+impl Screen {
+    pub fn open(mode: Mode) -> Result<Self> {
+        ensure!(
+            mode.interactive,
+            "This command requires an interactive terminal"
+        );
+        let screen = Self {
+            terminal: Terminal::new(CrosstermBackend::new(io::stdout()))?,
+            color: mode.color,
+        };
+        terminal::enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        Ok(screen)
+    }
+
+    /// A menu returns an original row index even when filtered.
+    pub fn menu(
+        &mut self,
+        title: &str,
+        rows: &[(String, String)],
+        start: usize,
+        searchable: bool,
+    ) -> Result<Option<usize>> {
+        let accent = style(self.color, BLUE);
+        let mut query = String::new();
+        let mut pos = start;
+        let mut state = ListState::default();
+        loop {
+            let search = query.to_lowercase();
+            let matches: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, (name, _))| search.is_empty() || name.to_lowercase().contains(&search))
+                .collect();
+            let len = matches.len();
+            pos = pos.min(len.saturating_sub(1));
+            state.select((len > 0).then_some(pos));
+            let heading = if query.is_empty() {
+                plain(title)
+            } else {
+                format!("{}   / {}", plain(title), plain(&query))
+            };
+            self.terminal.draw(|frame| {
+                let [top, list, foot] = columns(frame.area());
+                frame.render_widget(
+                    Paragraph::new(format!("  OpenBench   /   {heading}"))
+                        .style(accent.add_modifier(Modifier::BOLD)),
+                    top,
+                );
+                let items = matches.iter().map(|(_, (name, val))| {
+                    let text = if val.is_empty() {
+                        Line::from(plain(name))
+                    } else {
+                        Line::from(vec![
+                            Span::styled(format!("{:<20} ", plain(name)), accent),
+                            Span::raw(plain(val)),
+                        ])
+                    };
+                    let tone = if name.starts_with('!') {
+                        style(self.color, YELLOW)
+                    } else {
+                        Style::default()
+                    };
+                    ListItem::new(text).style(tone)
+                });
+                let list_widget = List::new(items)
+                    .highlight_symbol(" › ")
+                    .highlight_style(accent.add_modifier(Modifier::REVERSED))
+                    .block(Block::default().borders(Borders::TOP | Borders::BOTTOM));
+                frame.render_stateful_widget(list_widget, list, &mut state);
+                let hint = match (searchable, len) {
+                    (true, 0) => "No matches   ",
+                    (true, _) => "Type to filter   ",
+                    _ => "Home Top   ",
+                };
+                let label = format!(
+                    "  ↑↓ Move   {hint}Enter Select   Esc Back    {}/{}",
+                    if len == 0 { 0 } else { pos + 1 },
+                    len
+                );
+                frame.render_widget(
+                    Paragraph::new(label)
+                        .style(accent)
+                        .wrap(Wrap { trim: true }),
+                    foot,
+                );
+            })?;
+            match key()?.code {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Enter if len > 0 => return Ok(Some(matches[pos].0)),
+                KeyCode::Up | KeyCode::BackTab => {
+                    pos = pos.checked_sub(1).unwrap_or(len.saturating_sub(1))
+                }
+                KeyCode::Down | KeyCode::Tab => pos = (pos + 1) % len.max(1),
+                KeyCode::Home => pos = 0,
+                KeyCode::End => pos = len,
+                KeyCode::PageDown => pos += 10,
+                KeyCode::PageUp => pos = pos.saturating_sub(10),
+                KeyCode::Char(c) if searchable && !c.is_control() => {
+                    query.push(c);
+                    pos = 0;
+                }
+                KeyCode::Backspace if searchable => {
+                    query.pop();
+                    pos = 0;
+                }
+                _ => (),
+            }
+        }
+    }
+
+    pub fn choose(
+        &mut self,
+        title: &str,
+        choices: &[String],
+        current: &str,
+    ) -> Result<Option<String>> {
+        ensure!(!choices.is_empty(), "No choices available for {title}");
+        let rows: Vec<_> = choices.iter().map(|s| (s.clone(), String::new())).collect();
+        let pos = choices.iter().position(|s| s == current).unwrap_or(0);
+        Ok(self
+            .menu(title, &rows, pos, true)?
+            .map(|i| choices[i].clone()))
+    }
+
+    pub fn edit(&mut self, title: &str, value: &str) -> Result<Option<String>> {
+        let accent = style(self.color, BLUE);
+        let mut chars: Vec<_> = value.chars().collect();
+        let mut pos = chars.len();
+        loop {
+            self.terminal.draw(|frame| {
+                let [top, mid, foot] = columns(frame.area());
+                frame.render_widget(
+                    Paragraph::new(format!("  OpenBench   /   {}", plain(title))).style(accent),
+                    top,
+                );
+                let width = usize::from(mid.width.saturating_sub(6));
+                let start = pos.saturating_sub(width);
+                let line = Line::from(vec![
+                    Span::raw(plain(&chars[start..pos].iter().collect::<String>())),
+                    Span::styled(
+                        plain(&chars.get(pos).unwrap_or(&' ').to_string()),
+                        accent.add_modifier(Modifier::REVERSED),
+                    ),
+                    Span::raw(plain(
+                        &chars[(pos + 1).min(chars.len())..]
+                            .iter()
+                            .collect::<String>(),
+                    )),
+                ]);
+                frame.render_widget(
+                    Paragraph::new(line).block(Block::default().borders(Borders::ALL)),
+                    mid,
+                );
+                frame.render_widget(
+                    Paragraph::new("  Enter Apply   Ctrl+U Clear   Esc Cancel").style(accent),
+                    foot,
+                );
+            })?;
+            let k = key()?;
+            match k.code {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Enter => return Ok(Some(chars.into_iter().collect())),
+                KeyCode::Left => pos = pos.saturating_sub(1),
+                KeyCode::Right => pos = (pos + 1).min(chars.len()),
+                KeyCode::Home => pos = 0,
+                KeyCode::End => pos = chars.len(),
+                KeyCode::Backspace if pos > 0 => {
+                    pos -= 1;
+                    chars.remove(pos);
+                }
+                KeyCode::Delete if pos < chars.len() => {
+                    chars.remove(pos);
+                }
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    chars.clear();
+                    pos = 0;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    chars.insert(pos, c);
+                    pos += 1;
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
+pub fn pick(mode: Mode, title: &str, choices: &[String]) -> Result<String> {
+    Screen::open(mode)?
+        .choose(title, choices, "")?
+        .ok_or_else(|| anyhow::anyhow!("Cancelled"))
+}
+
+pub fn confirm(question: &str) -> Result<bool> {
+    Ok(matches!(
+        config::prompt(&format!("{} [y/N]", plain(question)))?
+            .to_lowercase()
+            .as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn optional(screen: &mut Screen, key: &str, field: &mut Option<String>) -> Result<()> {
+    if let Some(value) = screen.edit(key, field.as_deref().unwrap_or(""))? {
+        *field = (!value.is_empty()).then_some(value);
+    }
+    Ok(())
+}
+
+pub fn configure(cfg: &mut Config, mode: Mode) -> Result<()> {
+    let mut screen = Screen::open(mode)?;
+    let mut pos = 0;
+    let mut title = "Configuration".to_owned();
+    loop {
+        let mut rows = vec![
+            (
+                "Default server".into(),
+                cfg.default_server.clone().unwrap_or_default(),
+            ),
+            (
+                "Default preset".into(),
+                cfg.default_preset.clone().unwrap_or_default(),
+            ),
+            (
+                "Headless".into(),
+                if cfg.headless {
+                    "on · writes skip review"
+                } else {
+                    "off"
+                }
+                .into(),
+            ),
+            ("Git remote".into(), cfg.git.remote.clone()),
+            ("Stacked branches".into(), cfg.git.detect_base.to_string()),
+            (
+                "Colors".into(),
+                if cfg.display.color == config::Color::Auto {
+                    "auto"
+                } else {
+                    "never"
+                }
+                .into(),
+            ),
+            (
+                "Refresh (seconds)".into(),
+                cfg.display.refresh_interval.to_string(),
+            ),
+            ("Server presets".into(), "Set a per-server default".into()),
+            ("Engine rules".into(), "Set a base or preset".into()),
+            ("Save preferences".into(), String::new()),
+        ];
+        if cfg.servers.is_empty() {
+            rows[0].1 = "Run openbench server add NAME URL".into();
+        }
+        let Some(i) = screen.menu(&title, &rows, pos, false)? else {
+            return Ok(());
+        };
+        pos = i;
+        title = "Configuration".into();
+        match i {
+            0 | 7 => {
+                if cfg.servers.is_empty() {
+                    title = "Add a server first with openbench server add".into();
+                    continue;
+                }
+                let names = cfg.servers.keys().cloned().collect::<Vec<_>>();
+                if let Some(name) = screen.choose(
+                    "Server",
+                    &names,
+                    cfg.default_server.as_deref().unwrap_or(""),
+                )? {
+                    if i == 0 {
+                        cfg.default_server = Some(name);
+                    } else {
+                        optional(
+                            &mut screen,
+                            "Server preset",
+                            &mut cfg.servers.get_mut(&name).unwrap().default_preset,
+                        )?;
+                    }
+                }
+            }
+            1 => optional(&mut screen, "Default preset", &mut cfg.default_preset)?,
+            2 => cfg.headless = !cfg.headless,
+            3 => {
+                if let Some(name) = screen.edit("Git remote", &cfg.git.remote)? {
+                    if config::valid_name(&name).is_ok() {
+                        cfg.git.remote = name;
+                    } else {
+                        title = "Invalid Git remote".into();
+                    }
+                }
+            }
+            4 => cfg.git.detect_base = !cfg.git.detect_base,
+            5 => {
+                cfg.display.color = if cfg.display.color == config::Color::Auto {
+                    config::Color::Never
+                } else {
+                    config::Color::Auto
+                }
+            }
+            6 => {
+                if let Some(s) = screen.edit(
+                    "Refresh interval",
+                    &cfg.display.refresh_interval.to_string(),
+                )? {
+                    if let Ok(n) = s.parse::<NonZeroU32>() {
+                        cfg.display.refresh_interval = n;
+                    } else {
+                        title = "Enter a positive interval".into();
+                    }
+                }
+            }
+            8 => {
+                if let Some(name) = screen.edit("Engine name", "")?
+                    && !name.is_empty()
+                {
+                    let rule = cfg.engines.entry(name).or_default();
+                    optional(&mut screen, "Engine preset", &mut rule.default_preset)?;
+                    optional(&mut screen, "Base branch", &mut rule.base)?;
+                }
+            }
+            _ => {
+                cfg.save()?;
+                drop(screen);
+                println!("Saved {}", config::path()?.display());
+                return Ok(());
+            }
+        }
+    }
+}
