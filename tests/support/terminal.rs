@@ -70,9 +70,101 @@ fn terminal(lab: &Lab, args: &[&str], steps: &[(&str, &[u8])]) -> String {
     let log = String::from_utf8_lossy(&log).into_owned();
     assert!(status.success(), "terminal command {args:?} failed");
     assert_eq!(sent, steps.len());
-    assert!(log.contains("\x1b[?1049h") && log.contains("\x1b[?1049l"));
+    let fullscreen = !args.contains(&"status") || args.contains(&"--watch");
+    assert_eq!(log.contains("\x1b[?1049h"), fullscreen);
+    assert_eq!(log.contains("\x1b[?1049l"), fullscreen);
+    lab.assert_no_secret(&log);
     assert!(!log.contains("38;2;"), "NO_COLOR was ignored");
     log
+}
+
+#[test]
+fn status_snapshot_stays_in_the_shell() {
+    let lab = Lab::new();
+    let list = terminal(&lab, &["status"], &[]);
+    assert!(list.contains("1 running") && list.contains("Awaiting approval"));
+    assert!(list.contains("Chaos") && list.contains("-0.12") && !list.contains("Trend"));
+    let detail = terminal(&lab, &["status", "1"], &[]);
+    assert!(detail.contains("Prelude #1") && detail.contains("patch  vs  main"));
+    assert!(detail.contains("1234567") && detail.contains("7654321"));
+    assert!(lab.writes().is_empty());
+}
+
+#[test]
+fn dashboard_inspects_tests_and_returns_to_the_filtered_list() {
+    let lab = Lab::new();
+    let log = terminal(
+        &lab,
+        &["status", "--watch"],
+        &[
+            ("Inspect", b"\r"),
+            ("Performance", b"g"),
+            ("Elo", b"d"),
+            ("Bench", b"\x1b"),
+            ("Inspect", b"m"),
+            ("All", b"\r"),
+            ("approval", b"q"),
+        ],
+    );
+    assert!(log.contains("Workers") && log.contains("Threads") && log.contains("Graph"));
+    assert!(!log.contains("Trend"));
+    assert!(lab.writes().is_empty());
+    let state = lab.state.lock().unwrap();
+    for id in [1, 2] {
+        assert!(
+            state
+                .requests
+                .contains(&format!("GET /api/workload/{id}/info/"))
+        );
+    }
+}
+
+#[test]
+fn live_worker_totals_use_one_directory_read_and_follow_the_local_alias() {
+    let lab = Lab::new();
+    terminal(&lab, &["status", "--watch"], &[("31.6", b"q")]);
+    {
+        let mut state = lab.state.lock().unwrap();
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|r| *r == "GET /machines/")
+                .count(),
+            1
+        );
+        state.requests.clear();
+        state.workers_redirect = true;
+    }
+    let log = terminal(
+        &lab,
+        &["status", "1", "--watch", "--interval", "1"],
+        &[("31.6", b"r"), ("since", b"q")],
+    );
+    assert!(log.contains("MNPS"));
+    let state = lab.state.lock().unwrap();
+    assert_eq!(
+        state
+            .requests
+            .iter()
+            .filter(|r| *r == "GET /machines/")
+            .count(),
+        1
+    );
+    assert!(state.requests.contains(&"GET /workers/".to_string()));
+    assert!(state.requests.iter().all(|r| r.starts_with("GET ")));
+}
+
+#[test]
+fn individual_watch_recovers_a_failed_read_and_leaves_final_result() {
+    let lab = Lab::new();
+    lab.state.lock().unwrap().fail_poll = Some(2);
+    let log = terminal(&lab, &["status", "5", "--watch", "--interval", "1"], &[]);
+    assert!(log.contains("60.0%") && log.contains("503"));
+    let (_, final_result) = log.split_once("\x1b[?1049l").unwrap();
+    assert!(final_result.contains("FINISHED") && final_result.contains("12 / 20 games"));
+    assert_eq!(lab.state.lock().unwrap().polls, 3);
+    assert!(lab.writes().is_empty());
 }
 
 #[test]

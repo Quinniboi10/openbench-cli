@@ -97,12 +97,21 @@ an actionable error when required input is missing. Explicit headless mode
 permits fully resolved submissions. Losing the terminal alone must never
 authorize a write. Confirm interactive stops and check workload type first.
 
-Show running and unapproved tests by default. Use a Pending state and dashes
-for unavailable statistics. Filter `--mine` by the selected profile's username.
+Show running and unapproved tests by default. Group tests awaiting approval
+in the terminal. Keep the Pending state and dashes for unavailable statistics
+in plain output. Filter `--mine` by the selected profile's username.
 Show muted colors interactively, respect `NO_COLOR`, and use plain redirected
 output. Keep diagnostics on stderr. Emit one JSON value for `--json` and one
 per update for `--watch --json`. Require JSON for headless watching. Exit an
 individual watch after showing the final result.
+
+Interactive watches track recent observations by test ID in memory. Use the
+index for the list and read settings for the selected preview. During
+inspection, poll the selected workload. Share one optional worker directory
+read across running tests to show assigned threads and estimated MNPS.
+Keep input responsive during refreshes.
+Temporary read failures should leave the previous observation visible with
+its age. Never retry a write as part of a watch.
 
 ## Acceptance checks
 

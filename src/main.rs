@@ -76,7 +76,7 @@ fn run() -> Result<()> {
                 }
                 Command::New(new) => create::run(&mut api, &cfg, name, profile, mode, *new),
                 Command::Status(options) => status::run(
-                    &mut api,
+                    api,
                     name,
                     profile,
                     mode,

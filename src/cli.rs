@@ -64,11 +64,16 @@ pub enum ServerCommand {
 
 #[derive(Args)]
 pub struct Status {
+    /// Inspect a test by ID, including a finished test
     pub id: Option<std::num::NonZeroU64>,
     /// Only show tests by the selected profile's OpenBench username
     #[arg(long)]
     pub mine: bool,
-    /// Refresh until interrupted or the selected test finishes
+    /// Open a live dashboard, watch one ID to completion, or stream updates with --json
+    ///
+    /// Use arrows to select, Enter to inspect and Esc to go back.
+    /// Press m for your tests, g to change graphs, d for details, r to refresh or q to quit.
+    /// Outside an interactive terminal, watching requires --json.
     #[arg(long)]
     pub watch: bool,
     /// Emit JSON (one complete value per update when watching)

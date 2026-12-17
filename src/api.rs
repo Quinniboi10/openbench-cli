@@ -42,12 +42,13 @@ pub struct Networks {
     pub networks: Vec<Network>,
 }
 
-pub struct Api<'a> {
-    profile: &'a Profile,
+pub struct Api {
+    profile: Profile,
     interactive: bool,
     client: Client,
     cookies: Arc<Jar>,
     root: Url,
+    workers_path: &'static str,
     logged_in: bool,
     read_password: Option<String>,
 }
@@ -56,11 +57,29 @@ pub fn selector(css: &str) -> Selector {
     Selector::parse(css).expect("valid static selector")
 }
 
+#[derive(Debug)]
+struct HttpStatus(reqwest::StatusCode);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OpenBench returned HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+pub fn temporary_read_failure(err: &anyhow::Error) -> bool {
+    err.is::<reqwest::Error>()
+        || err.is::<std::io::Error>()
+        || err
+            .downcast_ref::<HttpStatus>()
+            .is_some_and(|s| s.0.is_server_error() || matches!(s.0.as_u16(), 408 | 429))
+}
+
 fn body(mut response: Response) -> Result<String> {
     ensure!(
         response.status().is_success(),
-        "OpenBench returned HTTP {}",
-        response.status()
+        HttpStatus(response.status())
     );
     let mut text = String::new();
     const LIMIT: u64 = 16 * 1024 * 1024;
@@ -87,13 +106,15 @@ fn auth_error(v: &Value) -> bool {
         .is_some_and(|s| s.to_lowercase().contains("authenticat"))
 }
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+
 fn client_builder() -> reqwest::blocking::ClientBuilder {
     Client::builder()
         .user_agent(concat!("openbench-cli/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(45))
+        .timeout(REQUEST_TIMEOUT)
 }
 
 fn send(request: RequestBuilder) -> Result<Response> {
@@ -119,19 +140,26 @@ pub fn probe(url: &str) -> Result<bool> {
     Ok(false)
 }
 
-impl<'a> Api<'a> {
-    pub fn new(profile: &'a Profile, interactive: bool) -> Result<Self> {
+impl Api {
+    pub fn new(profile: &Profile, interactive: bool) -> Result<Self> {
         let cookies = Arc::new(Jar::default());
         let client = client_builder().cookie_provider(cookies.clone()).build()?;
         Ok(Self {
-            profile,
+            profile: profile.clone(),
             client,
             interactive,
             cookies,
             root: Url::parse(&profile.url)?,
+            workers_path: "machines/",
             logged_in: false,
             read_password: None,
         })
+    }
+
+    // A watch can authenticate before opening the terminal. Background reads
+    // must never prompt over the dashboard or compete with its keyboard input.
+    pub fn disable_prompts(&mut self) {
+        self.interactive = false;
     }
 
     fn url(&self, path: &str) -> Url {
@@ -321,15 +349,40 @@ impl<'a> Api<'a> {
         }
     }
 
-    pub fn index(&mut self) -> Result<Html> {
+    fn page(&mut self, path: &str, timeout: Duration) -> Result<Response> {
         if self.profile.requires_login {
             self.require_login()?;
         }
-        let url = self.url("index/");
-        let mut response = send(self.client.get(url.clone()))?;
+        let get = |api: &Self| send(api.client.get(api.url(path)).timeout(timeout));
+        let mut response = get(self)?;
         if self.redirects_to(&response, "login/") {
             self.require_login()?;
-            response = send(self.client.get(url))?;
+            response = get(self)?;
+        }
+        Ok(response)
+    }
+
+    pub fn index(&mut self) -> Result<Html> {
+        let page = Html::parse_document(&body(self.page("index/", REQUEST_TIMEOUT)?)?);
+        if page
+            .select(&selector("a[href='/workers/'], a[href='/workers']"))
+            .next()
+            .is_some()
+        {
+            self.workers_path = "workers/";
+        }
+        Ok(page)
+    }
+
+    pub fn workers(&mut self) -> Result<Html> {
+        // Optional capacity readings share the poller with the live scores.
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let mut response = self.page(self.workers_path, TIMEOUT)?;
+        // Direct watches don't read the index. Accept only the known local
+        // destination, and remember it instead of following redirects on every poll.
+        if self.workers_path == "machines/" && self.redirects_to(&response, "workers/") {
+            self.workers_path = "workers/";
+            response = self.page(self.workers_path, TIMEOUT)?;
         }
         Ok(Html::parse_document(&body(response)?))
     }

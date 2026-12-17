@@ -1,3 +1,8 @@
+mod history;
+mod view;
+mod watch;
+mod workers;
+
 use crate::{
     Mode,
     api::{Api, selector},
@@ -6,14 +11,10 @@ use crate::{
     plain, ui,
 };
 use anyhow::{Context, Result, bail, ensure};
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    style::{Color as TermColor, Stylize},
-};
+use crossterm::style::{Color as TermColor, Stylize};
 use ratatui::{
     style::Color,
     text::{Line, Span},
-    widgets::Paragraph,
 };
 use regex::Regex;
 use scraper::{ElementRef, Html};
@@ -22,7 +23,7 @@ use std::{
     io::{self, IsTerminal, Write},
     num::NonZeroU32,
     sync::LazyLock,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -78,6 +79,8 @@ struct Summary {
     games: Option<u64>,
     elo: Option<f64>,
     llr: Option<f64>,
+    #[serde(skip)]
+    tri: Option<[u64; 3]>,
 }
 
 impl Test {
@@ -147,15 +150,7 @@ fn summaries(page: &Html, mine: Option<&str>) -> Result<Vec<Summary>> {
         }
         // Ignore column headings, priority groups, and test notes.
         let stat = row.select(&stats).next();
-        let Some((id, name)) = row.select(&link).find_map(|a| {
-            let id = a
-                .attr("href")?
-                .trim_matches('/')
-                .strip_prefix("test/")?
-                .parse::<u64>()
-                .ok()?;
-            Some((id, text(a)))
-        }) else {
+        let Some((id, name)) = row.select(&link).find_map(|a| Some((test_id(a)?, text(a)))) else {
             if stat.is_none()
                 || row.select(&link).any(|a| {
                     a.attr("href")
@@ -177,27 +172,43 @@ fn summaries(page: &Html, mine: Option<&str>) -> Result<Vec<Summary>> {
         }
         let engine = text(row.select(&engine).next().context("Missing test engine")?);
         let stat = text(stat.context("Missing OpenBench statistics")?);
-        let (mode, games, elo, llr) = parse_stats(&stat, state == "Pending")?;
+        let stats = parse_stats(&stat, state == "Pending")?;
         tests.push(Summary {
             id,
             name,
             engine,
             author: author.into(),
             state,
-            test_mode: mode.into(),
-            games,
-            elo,
-            llr,
+            test_mode: stats.mode.into(),
+            games: stats.games,
+            elo: stats.elo,
+            llr: stats.llr,
+            tri: stats.tri,
         });
     }
     bail!("Incomplete OpenBench test list (missing Finished section)")
+}
+
+fn test_id(link: ElementRef<'_>) -> Option<u64> {
+    link.attr("href")?
+        .trim_matches('/')
+        .strip_prefix("test/")?
+        .parse()
+        .ok()
 }
 
 fn text(node: ElementRef<'_>) -> String {
     node.text().collect::<Vec<_>>().join(" ").trim().to_owned()
 }
 
-type Stats = (&'static str, Option<u64>, Option<f64>, Option<f64>);
+#[derive(Default)]
+struct Stats {
+    mode: &'static str,
+    games: Option<u64>,
+    elo: Option<f64>,
+    llr: Option<f64>,
+    tri: Option<[u64; 3]>,
+}
 
 fn parse_stats(stat: &str, pending: bool) -> Result<Stats> {
     static RESULT: LazyLock<Regex> =
@@ -209,17 +220,27 @@ fn parse_stats(stat: &str, pending: bool) -> Result<Stats> {
     let sprt = &result[1] == "LLR";
     let mode = if sprt { "SPRT" } else { "GAMES" };
     if pending {
-        return Ok((mode, None, None, None));
+        return Ok(Stats {
+            mode,
+            ..Stats::default()
+        });
     }
     let metric = result[2].parse::<f64>()?;
     let counts = WLD.captures(stat).context("Missing win/loss/draw counts")?;
     let games = counts[1].parse()?;
+    let tri = [counts[3].parse()?, counts[4].parse()?, counts[2].parse()?];
     let rating = if sprt {
-        elo(&[counts[3].parse()?, counts[4].parse()?, counts[2].parse()?])
+        elo(&tri)
     } else {
         (games > 0).then_some(metric)
     };
-    Ok((mode, Some(games), rating, sprt.then_some(metric)))
+    Ok(Stats {
+        mode,
+        games: Some(games),
+        elo: rating,
+        llr: sprt.then_some(metric),
+        tri: Some(tri),
+    })
 }
 
 fn signed(value: Option<f64>) -> String {
@@ -299,18 +320,8 @@ fn table(name: &str, tests: &[Summary]) -> Vec<Line<'static>> {
     lines
 }
 
-fn detail(name: &str, t: &Test) -> Vec<Line<'static>> {
-    let mut lines = vec![
-        Line::from(vec![
-            span(
-                format!("OpenBench  /  {name}  /  #{}   {}   ", t.id, t.test_mode),
-                ui::BLUE,
-            ),
-            span(t.state().into(), state_tone(t.state())),
-        ]),
-        Line::from(plain(&t.info)),
-        Line::default(),
-    ];
+fn revision_lines(t: &Test) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     for (label, engine, rev, net, tc, opts) in [
         (
             "Dev",
@@ -344,6 +355,22 @@ fn detail(name: &str, t: &Test) -> Vec<Line<'static>> {
             rev.bench
         ))));
     }
+    lines
+}
+
+fn detail(name: &str, t: &Test) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(vec![
+            span(
+                format!("OpenBench  /  {name}  /  #{}   {}   ", t.id, t.test_mode),
+                ui::BLUE,
+            ),
+            span(t.state().into(), state_tone(t.state())),
+        ]),
+        Line::from(plain(&t.info)),
+        Line::default(),
+    ];
+    lines.extend(revision_lines(t));
     lines.push(Line::default());
     let pending = t.state() == "Pending";
     let games = if pending {
@@ -415,55 +442,6 @@ fn print_lines(lines: Vec<Line<'_>>, color: bool) {
     }
 }
 
-fn watch_frame(
-    screen: &mut ui::Screen,
-    lines: Vec<Line<'static>>,
-    delay: Duration,
-    offset: &mut (u16, u16),
-) -> Result<bool> {
-    let start = Instant::now();
-    let width = lines.iter().map(Line::width).max().unwrap_or_default() as u16;
-    loop {
-        screen.terminal.draw(|frame| {
-            let mut area = frame.area();
-            area.height = area.height.saturating_sub(1);
-            offset.0 = offset
-                .0
-                .min((lines.len() as u16).saturating_sub(area.height));
-            offset.1 = offset.1.min(width.saturating_sub(area.width));
-            frame.render_widget(Paragraph::new(lines.clone()).scroll(*offset), area);
-            area.y += area.height;
-            area.height = 1;
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "←↑↓→ Scroll    q Quit    r Refresh    Every {}s",
-                    delay.as_secs()
-                )),
-                area,
-            );
-        })?;
-        if start.elapsed() >= delay || !event::poll(delay.saturating_sub(start.elapsed()))? {
-            return Ok(true);
-        }
-        if let Event::Key(k) = event::read()?
-            && k.kind != KeyEventKind::Release
-        {
-            match k.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(false),
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Ok(false);
-                }
-                KeyCode::Down => offset.0 = offset.0.saturating_add(1),
-                KeyCode::Up => offset.0 = offset.0.saturating_sub(1),
-                KeyCode::Right => offset.1 = offset.1.saturating_add(4),
-                KeyCode::Left => offset.1 = offset.1.saturating_sub(4),
-                KeyCode::Char('r') => return Ok(true),
-                _ => (),
-            }
-        }
-    }
-}
-
 fn write_json(data: &impl Serialize) -> Result<()> {
     let mut out = io::stdout().lock();
     serde_json::to_writer(&mut out, data)?;
@@ -472,73 +450,61 @@ fn write_json(data: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn read_test(api: &mut Api, id: u64, owner: Option<&str>) -> Result<Test> {
+    let test: Test = api.workload(id)?;
+    ensure!(
+        owner.is_none_or(|u| u == test.author),
+        "Test #{id} does not match --mine"
+    );
+    Ok(test)
+}
+
 pub fn run(
-    api: &mut Api,
+    mut api: Api,
     name: &str,
     profile: &Profile,
     mode: Mode,
     options: Status,
     refresh: NonZeroU32,
 ) -> Result<()> {
-    let tui = options.watch && !options.json;
-    ensure!(
-        !tui || mode.interactive,
-        "Watching without an interactive terminal requires --json"
-    );
     let delay = Duration::from_secs(options.interval.unwrap_or(refresh).get().into());
+    if options.watch && !options.json {
+        ensure!(
+            mode.interactive,
+            "Watching without an interactive terminal requires --json"
+        );
+        return watch::run(api, name, &profile.username, mode, options, delay);
+    }
     let owner = options.mine.then_some(profile.username.as_str());
-    let mut screen = None;
-    let mut offset = (0, 0);
     loop {
-        let (mut lines, finished) = if let Some(id) = options.id {
-            let test: Test = api.workload(id.get())?;
-            ensure!(
-                owner.is_none_or(|u| u == test.author),
-                "Test #{id} does not match --mine"
-            );
+        let finished = if let Some(id) = options.id {
+            let test = read_test(&mut api, id.get(), owner)?;
             if options.json {
                 let mut value = serde_json::to_value(&test)?;
                 value["state"] = test.state().into();
                 value["elo"] = test.elo().into();
                 write_json(&value)?;
-                (Vec::new(), test.finished || test.deleted)
+            } else if mode.interactive {
+                view::print_test(name, &test, mode.color);
             } else {
-                (detail(name, &test), test.finished || test.deleted)
+                print_lines(detail(name, &test), mode.color);
             }
+            test.finished || test.deleted
         } else {
             let tests = summaries(&api.index()?, owner)?;
             if options.json {
                 write_json(&tests)?;
-                (Vec::new(), false)
+            } else if mode.interactive {
+                view::print_table(name, &tests, mode.color);
             } else {
-                (table(name, &tests), false)
+                print_lines(table(name, &tests), mode.color);
             }
+            false
         };
-        if !options.json && (!tui || finished) {
-            drop(screen.take());
-            print_lines(lines, mode.color);
-            return Ok(());
-        }
         if !options.watch || finished {
             return Ok(());
         }
-        if tui {
-            if !mode.color {
-                for line in &mut lines {
-                    for span in &mut line.spans {
-                        span.style = Default::default();
-                    }
-                }
-            }
-            if screen.is_none() {
-                screen = Some(ui::Screen::open(mode)?);
-            }
-            if !watch_frame(screen.as_mut().unwrap(), lines, delay, &mut offset)? {
-                return Ok(());
-            }
-        } else {
-            std::thread::sleep(delay);
-        }
+        std::thread::sleep(delay);
     }
 }
 

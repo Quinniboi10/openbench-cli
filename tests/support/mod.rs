@@ -24,6 +24,8 @@ pub struct State {
     pub fail_create: bool,
     pub stopped: bool,
     pub polls: usize,
+    pub fail_poll: Option<usize>,
+    pub workers_redirect: bool,
 }
 
 // Include the short on-page username, the canonical profile URL, an unsupported
@@ -87,6 +89,13 @@ fn serve(mut req: Request, state: &mut State, secret: &str) {
             String::new()
         }
         ("GET", "/profile/") if logged_in => "<main>Profile</main>".into(),
+        ("GET", "/machines/") if state.workers_redirect => {
+            headers.push(("Location", "/workers/"));
+            status = 302;
+            String::new()
+        }
+        ("GET", "/machines/") => include_str!("../fixtures/machines.html").into(),
+        ("GET", "/workers/") => include_str!("../fixtures/workers.html").into(),
         ("GET", "/index/") if state.private && !logged_in => {
             status = 302;
             headers.push(("Location", "/login/"));
@@ -135,7 +144,10 @@ fn serve(mut req: Request, state: &mut State, secret: &str) {
                 _ => "SPRT",
             };
             let done = state.stopped || (id == 5 && state.polls >= 2);
-            if id == 404 {
+            if state.fail_poll == Some(state.polls) {
+                status = 503;
+                String::new()
+            } else if id == 404 {
                 json!({"error":"Requested Workload Id does not exist"}).to_string()
             } else if state.bad_reply {
                 "[]".into()
@@ -331,11 +343,16 @@ impl Lab {
         cmd
     }
 
+    pub(super) fn assert_no_secret(&self, text: &str) {
+        assert!(!text.contains(&self.secret));
+    }
+
     fn invoke(&self, args: &[&str], success: bool) -> Output {
         let output = self.cmd(args).output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!stdout.contains(&self.secret) && !stderr.contains(&self.secret));
+        self.assert_no_secret(&stdout);
+        self.assert_no_secret(&stderr);
         assert!(!stderr.contains("panicked"), "unexpected panic: {stderr}");
         assert_eq!(
             output.status.success(),

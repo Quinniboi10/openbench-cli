@@ -165,15 +165,52 @@ openbench status 1234 --watch --interval 5
 openbench stop 1234
 ```
 
-The list includes pending and running tests. Pending statistics are displayed
-as dashes. `--mine` matches the profile's full OpenBench username. Use an ID
-to inspect a finished test. Tunes and DataGens are omitted from lists and
-rejected by ID. Fixed-game tests can be viewed, watched and stopped.
+`status` leaves a snapshot in the terminal. Running tests appear first,
+followed by tests awaiting approval. `--mine` matches the profile's full
+OpenBench username. Use an ID to inspect a finished test. Lists omit Tunes
+and DataGens, and looking up either type by ID returns an error.
 
-Use the arrow keys to scroll a live view, **r** to refresh and **q** to quit.
-An individual watch exits after the final update. Quitting a watch leaves
-the test running. `stop` asks for confirmation in a terminal and uses the
-upstream STOP action, preserving the test and results.
+### Live dashboard
+
+`openbench status --watch` opens a selectable list with a preview of the
+highlighted test. The list keeps your selection by test ID as rows move.
+The preview reads that test's settings once the selection settles. The
+dashboard keeps working if only the index is available.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ or j / k | Select a test |
+| Home / End | Jump to the first or last test |
+| m | Switch between your tests and everyone's |
+| Enter | Inspect the selected test |
+| g | Cycle through LLR (SPRT only), Elo, games per second and result percentages |
+| d | Toggle detailed settings, revisions and statistics. Use arrows to scroll |
+| Esc | Return to the list, or exit a watch started directly |
+| r | Refresh now |
+| q or Ctrl+C | Quit without stopping a test |
+
+The live table and preview show the workers and CPU threads assigned to each
+test, plus estimated throughput in millions of nodes per second (MNPS).
+Thread counts can differ from physical core counts. The CLI reads one worker
+directory per refresh and groups assignments by test ID. For each worker it
+averages the displayed development and base benchmark speeds, multiplies by
+assigned threads and sums those contributions across the test. These rounded
+benchmarks estimate capacity. A dash means a reading is unavailable. A zero
+worker count means the directory showed no workers assigned to that test.
+
+Graphs use the last 120 readings per test during this watch and stay in
+memory. Games per second uses the last 30 seconds of observations, or one
+interval if it's longer.
+Fixed games show an estimated time remaining once a positive rate is available.
+The SPRT marker shows the current LLR between the two decision bounds.
+
+If a refresh temporarily fails, the dashboard keeps the last successful
+reading visible and retries at the next interval. A watch started with an ID
+prints the final result and exits when the test finishes. A test opened from
+the dashboard stays available for inspection until you go back.
+
+`stop` asks for confirmation in a terminal and uses the upstream STOP action,
+preserving the test and its results.
 
 ## Scripts and agents
 
