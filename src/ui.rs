@@ -322,6 +322,12 @@ pub fn configure(cfg: &mut Config, mode: Mode) -> Result<()> {
             ),
             ("Server presets".into(), "Set a per-server default".into()),
             ("Engine rules".into(), "Set a base or preset".into()),
+            (
+                "DataGen preset".into(),
+                cfg.default_datagen_preset.clone().unwrap_or_default(),
+            ),
+            ("Server DataGen".into(), "Set a per-server preset".into()),
+            ("Engine DataGen".into(), "Set a per-engine preset".into()),
             ("Save preferences".into(), String::new()),
         ];
         if cfg.servers.is_empty() {
@@ -333,7 +339,7 @@ pub fn configure(cfg: &mut Config, mode: Mode) -> Result<()> {
         pos = i;
         title = "Configuration".into();
         match i {
-            0 | 7 => {
+            0 | 7 | 10 => {
                 if cfg.servers.is_empty() {
                     title = "Add a server first with openbench server add".into();
                     continue;
@@ -347,10 +353,19 @@ pub fn configure(cfg: &mut Config, mode: Mode) -> Result<()> {
                     if i == 0 {
                         cfg.default_server = Some(name);
                     } else {
+                        let server = cfg.servers.get_mut(&name).unwrap();
                         optional(
                             &mut screen,
-                            "Server preset",
-                            &mut cfg.servers.get_mut(&name).unwrap().default_preset,
+                            if i == 7 {
+                                "Server preset"
+                            } else {
+                                "Server DataGen preset"
+                            },
+                            if i == 7 {
+                                &mut server.default_preset
+                            } else {
+                                &mut server.default_datagen_preset
+                            },
                         )?;
                     }
                 }
@@ -386,15 +401,28 @@ pub fn configure(cfg: &mut Config, mode: Mode) -> Result<()> {
                     }
                 }
             }
-            8 => {
+            8 | 11 => {
                 if let Some(name) = screen.edit("Engine name", "")?
                     && !name.is_empty()
                 {
                     let rule = cfg.engines.entry(name).or_default();
-                    optional(&mut screen, "Engine preset", &mut rule.default_preset)?;
-                    optional(&mut screen, "Base branch", &mut rule.base)?;
+                    if i == 8 {
+                        optional(&mut screen, "Engine preset", &mut rule.default_preset)?;
+                        optional(&mut screen, "Base branch", &mut rule.base)?;
+                    } else {
+                        optional(
+                            &mut screen,
+                            "Engine DataGen preset",
+                            &mut rule.default_datagen_preset,
+                        )?;
+                    }
                 }
             }
+            9 => optional(
+                &mut screen,
+                "DataGen preset",
+                &mut cfg.default_datagen_preset,
+            )?,
             _ => {
                 cfg.save()?;
                 drop(screen);

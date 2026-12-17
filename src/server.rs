@@ -57,6 +57,10 @@ fn save(
             .servers
             .get(&name)
             .and_then(|p| p.default_preset.clone()),
+        default_datagen_preset: cfg
+            .servers
+            .get(&name)
+            .and_then(|p| p.default_datagen_preset.clone()),
     };
     let password = profile.enter_password(mode.interactive)?;
     let mut api = Api::new(&profile, mode.interactive)?;

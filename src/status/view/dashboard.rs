@@ -25,6 +25,7 @@ fn field(text: &str, width: usize, right: bool) -> String {
 
 struct Table<'a> {
     width: usize,
+    kind: Kind,
     watch: Option<&'a Watch<'a>>,
 }
 
@@ -52,8 +53,19 @@ impl Table<'_> {
             (true, 76..) => 18,
             _ => 0,
         };
-        let games = if width >= 45 { 11 } else { 0 };
-        let metrics = if width >= 38 { 17 } else { 8 };
+        let datagen = self.kind == Kind::DataGen;
+        let games = if width >= 45 {
+            if datagen { 12 } else { 11 }
+        } else {
+            0
+        };
+        let metrics = if datagen {
+            if width >= 52 { 20 } else { 9 }
+        } else if width >= 38 {
+            17
+        } else {
+            8
+        };
         let room =
             width.saturating_sub(line.width() + id + 2 + engine + games + metrics + capacity);
         let author = if !live && width >= 74 {
@@ -63,7 +75,7 @@ impl Table<'_> {
         } else {
             0
         };
-        let branch = room - author;
+        let branch = room.saturating_sub(author);
         let number = data.map_or_else(|| "ID".into(), |t| t.id.to_string());
         line += span(
             field(&number, id, true),
@@ -91,12 +103,15 @@ impl Table<'_> {
         if let Some(t) = data
             && t.state == "Pending"
         {
-            let mode = if t.test_mode == "GAMES" {
-                "Fixed"
-            } else {
-                "SPRT"
+            let mode = match t.test_mode.as_str() {
+                "GAMES" => "Fixed".to_owned(),
+                "DATAGEN" => format!("{} games", count(t.max_games.unwrap_or_default())),
+                _ => "SPRT".to_owned(),
             };
-            line += span(field(mode, width - line.width(), true), ui::YELLOW);
+            line += span(
+                field(&mode, width.saturating_sub(line.width()), true),
+                ui::YELLOW,
+            );
         } else {
             let changed = history.and_then(History::previous).filter(|_| flash);
             let metric = |value, label: &str, n, old: Option<f64>| {
@@ -120,23 +135,34 @@ impl Table<'_> {
                 }
                 line += cell;
             }
-            if metrics > 8 {
-                line += metric(
-                    data.and_then(|r| r.elo),
-                    "Elo",
-                    9,
-                    changed.and_then(|p| p.elo),
-                );
-            }
-            if data.is_some_and(|t| t.test_mode == "GAMES") {
-                line += "   Fixed".fg(ui::BLUE);
+            if datagen {
+                if metrics > 9 {
+                    let target = data
+                        .and_then(|t| t.max_games)
+                        .map_or_else(|| "Target".into(), count);
+                    line += span(field(&target, metrics - 9, true), MUTED);
+                }
+                let progress = data.map_or_else(|| "Progress".into(), Summary::progress);
+                line += span(field(&progress, 9, true), ui::BLUE);
             } else {
-                line += metric(
-                    data.and_then(|r| r.llr),
-                    "LLR",
-                    8,
-                    changed.and_then(|p| p.llr),
-                );
+                if metrics > 8 {
+                    line += metric(
+                        data.and_then(|r| r.elo),
+                        "Elo",
+                        9,
+                        changed.and_then(|p| p.elo),
+                    );
+                }
+                if data.is_some_and(|t| t.test_mode == "GAMES") {
+                    line += "   Fixed".fg(ui::BLUE);
+                } else {
+                    line += metric(
+                        data.and_then(|r| r.llr),
+                        "LLR",
+                        8,
+                        changed.and_then(|p| p.llr),
+                    );
+                }
             }
             if capacity > 0 {
                 let load = self.watch.and_then(|w| w.capacity(data?.id));
@@ -173,17 +199,29 @@ impl Table<'_> {
     }
 }
 
-pub(in crate::status) fn print_table(name: &str, tests: &[Summary], color: bool) {
+pub(in crate::status) fn print_table(name: &str, kind: Kind, tests: &[Summary], color: bool) {
     let width = crossterm::terminal::size()
         .map_or(80, |size| size.0 as usize)
         .clamp(30, 160);
-    let table = Table { width, watch: None };
+    let table = Table {
+        width,
+        kind,
+        watch: None,
+    };
     let mut rows: Vec<_> = tests.iter().collect();
     rows.sort_by_key(|r| r.state == "Pending");
     let mut lines = vec![
         columns(
             Line::from(span(
-                format!("OpenBench  /  {}", fit(name, width / 3)),
+                format!(
+                    "{}  /  {}",
+                    if kind == Kind::DataGen {
+                        "DataGen"
+                    } else {
+                        "OpenBench"
+                    },
+                    fit(name, width / 3)
+                ),
                 ui::BLUE,
             )),
             totals(&rows, width),
@@ -192,7 +230,10 @@ pub(in crate::status) fn print_table(name: &str, tests: &[Summary], color: bool)
         rule(width),
     ];
     if rows.is_empty() {
-        lines.push(Line::from("No running or pending tests."));
+        lines.push(Line::from(format!(
+            "No running or pending {}s.",
+            kind.noun()
+        )));
     } else {
         lines.push(table.line(None, false, false));
         let mut pending = false;
@@ -212,13 +253,17 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, flash: bool
     let width = area.width as usize;
     let table = Table {
         width,
+        kind: w.kind,
         watch: Some(w),
     };
     let Some(selected) = rows.get(w.cursor) else {
         let text = if w.mine {
-            "No tests of yours in the queue. Press m to show all."
+            format!(
+                "No {}s of yours in the queue. Press m to show all.",
+                w.kind.noun()
+            )
         } else {
-            "No running or pending tests."
+            format!("No running or pending {}s.", w.kind.noun())
         };
         frame.render_widget(
             Line::from(text.fg(MUTED)).centered(),
@@ -282,11 +327,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, flash: bool
                 .get(&selected.id)
                 .and_then(Option::as_ref)
                 .map(|p| p.bounds);
-            let graph = if selected.test_mode == "SPRT" {
-                Graph::Llr
-            } else {
-                Graph::Elo
-            };
+            let graph = Graph::first(&selected.test_mode);
             graph::draw(
                 frame,
                 Rect::new(area.x, rect.bottom(), area.width, chart),
@@ -332,6 +373,37 @@ fn preview(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, selected: &Summary)
                 format!("Target  {} games", count(meta.max_games))
             };
             frame.render_widget(Line::from(settings.fg(MUTED)), row(area, 3));
+        }
+        return;
+    }
+    if let Some(target) = selected.max_games {
+        let games = selected.games.unwrap_or_default();
+        let label = format!("{} / {} games", count(games), count(target));
+        let remaining = target.saturating_sub(games);
+        frame.render_widget(
+            columns(
+                Line::from(label.bold()),
+                Line::from(eta(h, remaining).fg(MUTED)),
+                width,
+            ),
+            row(area, 1),
+        );
+        if area.height >= 4 {
+            frame.render_widget(inspection::progress(width, games, target), row(area, 2));
+            let load = capacity_line(w.capacity(selected.id), width);
+            let rate = Line::from(format!("{} games/hour", hourly(h)).fg(ui::BLUE));
+            if area.height >= 6 {
+                frame.render_widget(load, row(area, 3));
+                if let Some(v) = meta {
+                    frame.render_widget(Line::from(fit(&v.info, width)), row(area, 4));
+                }
+                frame.render_widget(
+                    columns(rate, Line::from(activity(h).fg(MUTED)), width),
+                    row(area, 5),
+                );
+            } else {
+                frame.render_widget(columns(rate, load, width), row(area, 3));
+            }
         }
         return;
     }

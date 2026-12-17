@@ -27,5 +27,8 @@ Pick a preset → review settings → **Submit SPRT test**. `Esc` cancels.
 | Your tests | `openbench status --mine` |
 | Watch live (`Enter` to inspect, `q` to quit) | `openbench status --watch` |
 | Stop a test, keep results | `openbench stop <ID>` |
+| [Generate self-play games](DESIGN.md#datagen) | `openbench datagen new --games 1000000 --tc N=5000` |
+| Watch your DataGens | `openbench datagen status --mine --watch` |
+| Save finished games | `openbench datagen download <ID>` |
 
 [Command reference](DESIGN.md) · [Settings](DESIGN.md#preferences) · [Dashboard keys](DESIGN.md#live-dashboard) · [Scripting](DESIGN.md#scripting)

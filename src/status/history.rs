@@ -1,7 +1,10 @@
 //! Session-local observations. Neither index HTML nor workload JSON supplies a
 //! time series. Use elapsed monotonic time, including slow or missed refreshes.
 use super::{Summary, Test};
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Instant,
+};
 
 const LIMIT: usize = 120;
 
@@ -20,10 +23,29 @@ pub(super) struct History {
     pub points: VecDeque<Sample>,
 }
 
+pub(super) fn observe_rows(
+    histories: &mut HashMap<u64, History>,
+    rows: &[Summary],
+    at: Instant,
+) -> HashSet<u64> {
+    let ids: HashSet<_> = rows.iter().map(|t| t.id).collect();
+    histories.retain(|id, _| ids.contains(id));
+    for row in rows {
+        histories.entry(row.id).or_default().observe_row(row, at);
+    }
+    ids
+}
+
+impl Sample {
+    pub fn hourly(&self) -> Option<f64> {
+        self.rate.map(|r| r * 3600.)
+    }
+}
+
 impl History {
-    pub fn observe_row(&mut self, row: &Summary, at: Instant) {
-        if let (Some(games), Some(tri)) = (row.games, row.tri) {
-            self.record(at, games, row.elo, row.llr, tri);
+    fn observe_row(&mut self, row: &Summary, at: Instant) {
+        if let Some(games) = row.games {
+            self.record(at, games, row.elo, row.llr, row.tri.unwrap_or_default());
         } else {
             self.points.clear();
         }
@@ -76,6 +98,10 @@ impl History {
 
     pub fn rate(&self) -> Option<f64> {
         self.points.back()?.rate
+    }
+
+    pub fn hourly(&self) -> Option<f64> {
+        self.points.back()?.hourly()
     }
 
     pub fn previous(&self) -> Option<&Sample> {

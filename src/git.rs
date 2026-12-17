@@ -53,7 +53,7 @@ pub struct Repo {
     pub warnings: Vec<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Revision {
     pub commit: Option<String>,
     pub bench: Option<u64>,

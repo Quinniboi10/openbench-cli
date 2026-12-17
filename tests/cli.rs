@@ -464,7 +464,10 @@ const MATT_INDEX: &str = r#"<div class="tests-page" id="live-tests" data-live>
 <td class="test-engine">Prelude</td><td class="test-revision"><a href="/test/5/">fixed</a></td>
 <td class="statblock">Elo: 1.20 +- 5.60 (95%)<br>Games: 32 W: 9 L: 8 D: 15</td></tr>
 <tr><td class="test-revision"><a href="/tune/3/">tune</a></td></tr>
-<tr><td class="test-revision"><a href="/datagen/4/">data</a></td></tr>
+<tr><td class="test-author"><a href="/user/chessplayer/">chessplayer</a></td>
+<td class="test-engine">Prelude</td><td class="test-revision"><a href="/datagen/4/">data</a></td>
+<td class="statblock">Generated 4289424/10000000 Games<br>Elo: -0.20 +- 0.60 (95%) [N=10000000]<br>
+Games: 4289424 W: 1600000 L: 1600000 D: 1089424<br>Progress: 42.9%</td></tr>
 </tbody></table></section>
 <section class="tests-section" aria-labelledby="finished-heading"><h2 id="finished-heading">Finished</h2>
 <table class="index-tests"><tr><td class="test-revision"><a href="/test/6/">done</a></td></tr></table>
@@ -509,6 +512,12 @@ fn mattbench_status_handles_separate_tables_and_notes() {
     assert_eq!(tests[2]["test_mode"], "GAMES");
     let mine = lab.ok(&["status", "--mine"]).0;
     assert!(mine.contains("fixed") && !mine.contains("lmr"));
+    let (out, err) = lab.ok(&["datagen", "status", "--mine", "--json"]);
+    assert!(err.is_empty());
+    let datagens: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(datagens.len(), 1);
+    assert_eq!(datagens[0]["games"], 4289424);
+    assert_eq!(datagens[0]["max_games"], 10000000);
     lab.state.lock().unwrap().index = Some(
         r#"<div id="live-tests"><section aria-labelledby="finished-heading"><h2>Finished</h2></section></div>"#,
     );

@@ -235,6 +235,74 @@ fn interactive_review_submits_once_and_watch_can_quit() {
 }
 
 #[test]
+fn datagen_review_can_supply_missing_games_preview_and_cancel() {
+    let lab = Lab::new();
+    lab.checkout();
+    terminal(
+        &lab,
+        &["datagen", "new", "--games", "100"],
+        &[("Submit DataGen", b"\x1b")],
+    );
+    let preview = terminal(
+        &lab,
+        &["datagen", "new", "--dry-run"],
+        &[
+            ("Set game target", b"\r"),
+            ("Clear", b"5000\r"),
+            ("Finish", b"\x1b[H\r"),
+        ],
+    );
+    assert!(preview.contains("No DataGen submitted") && preview.contains("5000"));
+    assert!(!preview.contains("SPRT bounds"));
+    assert!(lab.writes().is_empty());
+    terminal(
+        &lab,
+        &["datagen", "new", "--games", "100"],
+        &[("Submit DataGen", b"\r")],
+    );
+    assert_eq!(lab.writes(), ["POST /datagen/new/"]);
+}
+
+#[test]
+fn datagen_dashboard_and_final_summary_show_progress_instead_of_ratings() {
+    let lab = Lab::new();
+    let list = terminal(&lab, &["datagen", "status"], &[]);
+    assert!(
+        list.contains("Progress") && list.contains("Awaiting approval") && list.contains("60.0%")
+    );
+    let log = terminal(
+        &lab,
+        &["datagen", "status", "--watch", "--mine"],
+        &[
+            ("80.0", b"\r"),
+            ("Graph", b"g"),
+            // The graph titles share letters. Ratatui only repaints changed cells.
+            ("latest", b"d"),
+            ("Genfens", b"q"),
+        ],
+    );
+    assert!(log.contains("ETA") && !log.contains("Elo") && !log.contains("LLR"));
+    {
+        let mut state = lab.state.lock().unwrap();
+        state.polls = 0;
+        state.finish_datagen = Some(2);
+        state.workers_redirect = true;
+    }
+    let log = terminal(
+        &lab,
+        &["datagen", "status", "4", "--watch", "--interval", "1"],
+        &[],
+    );
+    let (_, result) = log.split_once("\x1b[?1049l").unwrap();
+    assert!(
+        result.contains("COMPLETED")
+            && result.contains("22 / 20 games")
+            && result.contains("100.0%")
+    );
+    assert!(lab.writes().is_empty());
+}
+
+#[test]
 fn editing_config_and_switching_preset_in_review() {
     let lab = Lab::new();
     lab.checkout();

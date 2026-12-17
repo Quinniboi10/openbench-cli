@@ -1,6 +1,6 @@
 # openbench reference and design
 
-[Quick start](README.md) · [Servers](#profiles-and-credentials) · [Settings](#preferences) · [Test options](#create-and-preview) · [Dashboard](#live-dashboard) · [Scripting](#scripting) · [Development](#development)
+[Quick start](README.md) · [Servers](#profiles-and-credentials) · [Settings](#preferences) · [Test options](#create-and-preview) · [DataGen](#datagen) · [Dashboard](#live-dashboard) · [Scripting](#scripting) · [Development](#development)
 
 The Rust CLI targets upstream OpenBench and supports MattBench. It uses the
 server's registered engine repositories. No local engine build is needed.
@@ -24,7 +24,8 @@ Run `openbench --help` for all commands or `openbench new --help` for test optio
 
 `new` creates SPRT tests. You can list, inspect, watch, and stop both SPRT
 and fixed-game tests. Lists omit Tunes and DataGens. Looking up an unsupported
-workload by ID fails before any modification. Interactive `stop` asks for
+workload by ID fails before any modification. Use `openbench datagen` for
+generation jobs. Interactive `stop` asks for
 confirmation, then sends the server's STOP action and preserves the results.
 
 ## Profiles and credentials
@@ -157,6 +158,51 @@ or saves preferences. Validation errors exit nonzero.
 A preview cannot verify GitHub access or server acceptance. If a submission's
 outcome is uncertain, check `openbench status --mine` before retrying.
 The CLI never retries a write automatically.
+
+## DataGen
+
+Run from a pushed branch of an engine that supports `genfens`. OpenBench
+workers generate the starting positions and play the games.
+
+| Task | Command |
+| --- | --- |
+| List server presets | `openbench datagen presets` |
+| Preview a run | `openbench datagen new --games 1000000 --tc N=5000 --dry-run` |
+| Review and submit | `openbench datagen new --games 1000000 --tc N=5000` |
+| Find your jobs | `openbench datagen status --mine` |
+| Watch one job | `openbench datagen status 9501 --watch` |
+| Stop early | `openbench datagen stop 9501` |
+| Save the archive | `openbench datagen download 9501 --output games.tar` |
+
+- **Game target** comes from `--games`, the experiment file, a DataGen preset,
+  or the review screen. A positive target is required. The count includes
+  both games when you enable `--play-reverses` to swap colors for each opening.
+- **Self-play** uses the development revision on both sides by default.
+  The base follows the development bench, network, options and time control
+  unless overridden. A different base revision uses its own bench.
+- **Defaults** are `N=5000`, no book (`NONE`), no reverses and `COMPACT` PGN
+  uploads. Use `--book NAME`, `--genfens 'depth 6'`, `--play-reverses no` or
+  `--upload-pgns VERBOSE` to override them. Genfens arguments are engine-specific.
+- **Presets** use the server's DataGen settings. Inspect one with
+  `openbench datagen presets NAME`. Choose it via `--preset`, the review screen
+  or `default_datagen_preset` in global, server or engine preferences.
+  The server's `default` applies when present. Empty presets work.
+  Test preset and base preferences stay separate.
+- **Experiment files** use the same precedence and common options as tests.
+  DataGen-specific keys are `games = 1000000`, `play_reverses = true` and
+  `genfens = "depth 6"`. Use `--headless` for unattended runs.
+
+The dashboard shows generated games, target, workers, threads and estimated
+MNPS. Speed and ETA need at least two readings. Press `g` to switch between
+games per hour and total games. For scripts, use
+`openbench datagen status 9501 --watch --json`. Each reading includes
+`progress_percent`, `games_per_hour` and `eta_seconds`. Unavailable estimates
+are `null`.
+
+Jobs that reach their target show **Completed**. Stopping early keeps the
+games and shows **Stopped**. Once workers disconnect and archiving finishes,
+`download` saves `<ID>.pgn.tar` in the current directory unless you specify
+`--output`. Existing files are preserved. The tar contains compressed PGNs.
 
 ## Headless and status behavior
 

@@ -2,6 +2,28 @@ use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Test,
+    DataGen,
+}
+
+impl Kind {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::DataGen => "datagen",
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::DataGen => "DataGen",
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "openbench", version, about, disable_help_subcommand = true)]
 pub struct Cli {
@@ -34,14 +56,41 @@ pub enum Command {
         name: Option<String>,
     },
     /// Review and submit an SPRT test
-    New(Box<New>),
+    New(Box<New<Sprt>>),
     /// Show pending and active tests or inspect one test by ID
     Status(Status),
     /// Stop a test without deleting its results
     Stop { id: std::num::NonZeroU64 },
+    /// Generate self-play games and download PGN archives
+    #[command(subcommand)]
+    Datagen(DataGenCommand),
     /// Print Absolute Shashin in the terminal
     #[command(hide = true)]
     Shashin,
+}
+
+#[derive(Subcommand)]
+pub enum DataGenCommand {
+    /// List DataGen presets or show one preset's settings
+    Presets {
+        /// Discover the engine from Git when omitted
+        #[arg(long)]
+        engine: Option<String>,
+        name: Option<String>,
+    },
+    /// Review and submit a DataGen using an engine with genfens support
+    New(Box<New<DataGen>>),
+    /// Show pending and active DataGens or inspect one by ID
+    Status(Status),
+    /// Stop a DataGen and keep its games
+    Stop { id: std::num::NonZeroU64 },
+    /// Save a finished DataGen's PGN archive without overwriting existing files
+    Download {
+        id: std::num::NonZeroU64,
+        /// Destination file (default: <ID>.pgn.tar)
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -67,15 +116,15 @@ pub enum ServerCommand {
 
 #[derive(Args)]
 pub struct Status {
-    /// Inspect a test by ID, including a finished test
+    /// Inspect a workload by ID, including a finished one
     pub id: Option<std::num::NonZeroU64>,
-    /// Only show tests by the selected profile's OpenBench username
+    /// Only show workloads by the selected profile's OpenBench username
     #[arg(long)]
     pub mine: bool,
     /// Open a live dashboard, watch one ID to completion, or stream updates with --json
     ///
     /// Use arrows to select, Enter to inspect and Esc to go back.
-    /// Press m for your tests, g to change graphs, d for details, r to refresh or q to quit.
+    /// Press m for your workloads, g to change graphs, d for details, r to refresh or q to quit.
     /// Outside an interactive terminal, watching requires --json.
     #[arg(long)]
     pub watch: bool,
@@ -88,7 +137,7 @@ pub struct Status {
 }
 
 #[derive(Args)]
-pub struct New {
+pub struct New<T: Args + Default> {
     /// Resolve and validate inputs, without submitting or changing preferences
     #[arg(long)]
     pub dry_run: bool,
@@ -96,23 +145,23 @@ pub struct New {
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
     #[command(flatten)]
-    pub settings: Settings,
+    pub settings: Settings<T>,
 }
 
 // The experiment file and command line intentionally use the same vocabulary.
 #[derive(Args, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Settings {
+pub struct Settings<T: Args + Default> {
     /// Registered engine name (default: discover from Git)
     #[arg(long)]
     pub engine: Option<String>,
-    /// Select a server test preset
+    /// Select a server preset
     #[arg(long)]
     pub preset: Option<String>,
     /// Development branch or revision (default: current checkout)
     #[arg(long)]
     pub dev: Option<String>,
-    /// Base branch or revision (default: remote HEAD)
+    /// Base revision (default: remote HEAD for tests, development revision for DataGen)
     #[arg(long)]
     pub base: Option<String>,
     /// Development network name, or an empty string for none
@@ -127,10 +176,10 @@ pub struct Settings {
     /// Override the node count from the base commit
     #[arg(long)]
     pub base_bench: Option<u64>,
-    /// Test description (default: development subject without bench)
+    /// Description (default: development subject without bench)
     #[arg(long)]
     pub description: Option<String>,
-    /// Set both time controls, e.g. 8.0+0.08
+    /// Set both time controls, e.g. 8.0+0.08 or N=5000
     #[arg(long)]
     pub tc: Option<String>,
     #[arg(long)]
@@ -144,15 +193,12 @@ pub struct Settings {
     pub dev_options: Option<String>,
     #[arg(long)]
     pub base_options: Option<String>,
-    /// Opening book name
+    /// Opening book name (DataGen defaults to NONE)
     #[arg(long)]
     pub book: Option<String>,
-    /// Elo hypotheses for SPRT
-    #[arg(long, num_args = 2, allow_negative_numbers = true, value_names = ["LOW", "HIGH"])]
-    pub sprt: Option<Vec<f64>>,
-    /// SPRT error probabilities
-    #[arg(long, num_args = 2, value_names = ["BETA", "ALPHA"])]
-    pub confidence: Option<Vec<f64>>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub specific: T,
     #[arg(long, allow_negative_numbers = true)]
     pub priority: Option<i32>,
     #[arg(long)]
@@ -163,6 +209,7 @@ pub struct Settings {
     pub scale_method: Option<String>,
     #[arg(long)]
     pub scale_nps: Option<u64>,
+    /// Upload PGNs in COMPACT or VERBOSE format, or use FALSE for tests
     #[arg(long)]
     pub upload_pgns: Option<String>,
     #[arg(long)]
@@ -177,4 +224,28 @@ pub struct Settings {
     pub isa_regex: Option<String>,
     #[arg(long)]
     pub uarch_regex: Option<String>,
+}
+
+#[derive(Args, Default, Deserialize, Serialize)]
+pub struct Sprt {
+    /// Elo hypotheses for SPRT
+    #[arg(long, num_args = 2, allow_negative_numbers = true, value_names = ["LOW", "HIGH"])]
+    pub sprt: Option<Vec<f64>>,
+    /// SPRT error probabilities
+    #[arg(long, num_args = 2, value_names = ["BETA", "ALPHA"])]
+    pub confidence: Option<Vec<f64>>,
+}
+
+#[derive(Args, Default, Deserialize, Serialize)]
+pub struct DataGen {
+    /// Target number of games (required unless supplied by a preset or experiment)
+    #[arg(long)]
+    pub games: Option<u64>,
+    /// Extra arguments for the engine's genfens command
+    #[arg(long, alias = "genfens-args", value_name = "ARGS")]
+    pub genfens: Option<String>,
+    /// Play each opening with both colors (default: no)
+    #[arg(long, num_args = 0..=1, default_missing_value = "yes", value_name = "YES|NO", hide_possible_values = true,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub play_reverses: Option<bool>,
 }

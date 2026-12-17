@@ -7,6 +7,8 @@ impl Graph {
             Graph::Llr => title("LLR history"),
             Graph::Elo => title("Elo history"),
             Graph::Rate => title("Games per second"),
+            Graph::Hourly => title("Games per hour"),
+            Graph::Generated => title("Generated games"),
             Graph::Results => {
                 title("Results over time")
                     + " Wins ".fg(ui::GREEN)
@@ -38,6 +40,8 @@ pub(super) fn draw(
             Graph::Llr => p.llr,
             Graph::Elo => p.elo,
             Graph::Rate => p.rate,
+            Graph::Hourly => p.hourly(),
+            Graph::Generated => Some(p.games as f64),
             Graph::Results => {
                 let [l, d, w] = p.tri;
                 let total = (l as f64 + d as f64 + w as f64) / 100.;
@@ -54,7 +58,7 @@ pub(super) fn draw(
         }
     }
     if data[0].is_empty() {
-        let message = if graph == Graph::Rate {
+        let message = if matches!(graph, Graph::Rate | Graph::Hourly) {
             "Measuring game speed…"
         } else {
             "Waiting for results…"
@@ -76,7 +80,11 @@ pub(super) fn draw(
     let bounds = bounds.filter(|(lo, hi)| graph == Graph::Llr && lo < hi);
     let (low, high) = match (graph, bounds) {
         (Graph::Results, _) => (0., 100.),
-        (Graph::Rate, _) => (0., (max * 1.08).max(1.0)),
+        (Graph::Rate | Graph::Hourly, _) => (0., (max * 1.08).max(1.0)),
+        (Graph::Generated, _) => {
+            let pad = ((max - min) * 0.12).max(1.);
+            ((min - pad).max(0.), max + pad)
+        }
         (_, Some(bounds)) => bounds,
         _ => {
             let pad = ((max - min) * 0.12).max(0.5);
@@ -86,6 +94,7 @@ pub(super) fn draw(
     let label = |v: f64| match graph {
         Graph::Results => format!("{v:.0}%"),
         Graph::Rate => format!("{v:.1}"),
+        Graph::Hourly | Graph::Generated => count(v.round() as u64),
         _ => format!("{v:+.2}"),
     };
     let axis = label(high).len().max(label(low).len()).min(10) as u16 + 1;

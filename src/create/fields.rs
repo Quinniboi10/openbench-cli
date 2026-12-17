@@ -1,6 +1,6 @@
 use crate::{
     api::{Catalog, Engine, Fields, Networks},
-    cli::Settings,
+    cli::Kind,
 };
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
@@ -16,17 +16,9 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("base_bench", ""),
     ("dev_options", "Threads=1 Hash=16"),
     ("base_options", "Threads=1 Hash=16"),
-    ("dev_time_control", "10.0+0.1"),
-    ("base_time_control", "10.0+0.1"),
     ("dev_network", ""),
     ("base_network", ""),
     ("info", ""),
-    ("book_name", ""),
-    ("test_bounds", "[0.00, 2.00]"),
-    ("test_confidence", "[0.05, 0.05]"),
-    ("test_mode", "SPRT"),
-    ("test_max_games", "N/A"),
-    ("upload_pgns", "FALSE"),
     ("priority", "0"),
     ("workload_size", "16"),
     ("throughput", "1000"),
@@ -40,9 +32,34 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("uarch_regex", "."),
 ];
 
-pub fn defaults(engine: &Engine, nets: &Networks) -> Result<Fields> {
+fn specific(kind: Kind) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        Kind::Test => &[
+            ("dev_time_control", "10.0+0.1"),
+            ("base_time_control", "10.0+0.1"),
+            ("book_name", ""),
+            ("test_bounds", "[0.00, 2.00]"),
+            ("test_confidence", "[0.05, 0.05]"),
+            ("test_mode", "SPRT"),
+            ("test_max_games", "N/A"),
+            ("upload_pgns", "FALSE"),
+        ],
+        Kind::DataGen => &[
+            ("dev_time_control", "N=5000"),
+            ("base_time_control", "N=5000"),
+            ("book_name", "NONE"),
+            ("datagen_max_games", ""),
+            ("datagen_custom_genfens", ""),
+            ("datagen_play_reverses", "NO"),
+            ("upload_pgns", "COMPACT"),
+        ],
+    }
+}
+
+pub fn defaults(kind: Kind, engine: &Engine, nets: &Networks) -> Result<Fields> {
     let mut fields: Fields = DEFAULTS
         .iter()
+        .chain(specific(kind))
         .map(|&(k, v)| (k.into(), v.into()))
         .collect();
     fields.insert("scale_nps".into(), engine.nps.to_string());
@@ -86,8 +103,24 @@ pub fn network_id(nets: &Networks, name: &str) -> Result<String> {
     Ok(net.sha256.clone())
 }
 
+// MattBench presets may store the server's option value (a network ID).
+// Only server presets get this translation. User inputs remain exact names.
+pub fn network_names(settings: &mut Fields, nets: &Networks) {
+    for key in ["dev_network", "base_network"] {
+        if let Some(value) = settings.get_mut(key)
+            && !value.is_empty()
+            && let Some(net) = nets.networks.iter().find(|n| n.sha256 == *value)
+        {
+            *value = net.name.clone();
+        }
+    }
+}
+
 fn value(key: &str, v: &Value) -> Result<String> {
     match v {
+        Value::Bool(b) if key == "datagen_play_reverses" => {
+            Ok(if *b { "YES" } else { "NO" }.into())
+        }
         Value::String(s) => Ok(s.clone()),
         Value::Number(n) => Ok(n.to_string()),
         Value::Array(a)
@@ -101,20 +134,24 @@ fn value(key: &str, v: &Value) -> Result<String> {
     }
 }
 
-pub fn preset(data: &BTreeMap<String, Value>) -> Result<Fields> {
+pub fn preset(kind: Kind, data: &BTreeMap<String, Value>) -> Result<Fields> {
     let mut fields = Fields::new();
     for (key, v) in data {
         match key.as_str() {
             // Older servers use the both_* shorthand.
-            "both_options" | "both_time_control" => {
+            "both_options" | "both_time_control" | "both_branch" | "both_network" => {
+                if kind == Kind::Test && matches!(key.as_str(), "both_branch" | "both_network") {
+                    continue;
+                }
                 for side in ["dev", "base"] {
                     fields
                         .entry(key.replacen("both", side, 1))
                         .or_insert(value(key, v)?);
                 }
             }
-            "index" | "owner" | "dev_branch" | "dev_bench" | "base_bench" | "info" => (),
-            _ if DEFAULTS.iter().any(|(k, _)| k == key) => {
+            "dev_bench" | "base_bench" | "info" => (),
+            "dev_branch" if kind == Kind::Test => (),
+            _ if DEFAULTS.iter().chain(specific(kind)).any(|(k, _)| k == key) => {
                 fields.insert(key.clone(), value(key, v)?);
             }
             _ => (), // Never forward arbitrary server keys into a POST.
@@ -123,7 +160,7 @@ pub fn preset(data: &BTreeMap<String, Value>) -> Result<Fields> {
     Ok(fields)
 }
 
-pub fn settings(options: &Settings) -> Result<Fields> {
+pub fn settings(options: &impl serde::Serialize) -> Result<Fields> {
     let mut fields = Fields::new();
     for (key, v) in serde_json::to_value(options)?.as_object().unwrap() {
         if v.is_null() {
@@ -141,6 +178,9 @@ pub fn settings(options: &Settings) -> Result<Fields> {
             "book" => "book_name",
             "sprt" => "test_bounds",
             "confidence" => "test_confidence",
+            "games" => "datagen_max_games",
+            "genfens" => "datagen_custom_genfens",
+            "play_reverses" => "datagen_play_reverses",
             "tc" | "options" => {
                 let suffix = if key == "tc" {
                     "time_control"
@@ -233,9 +273,12 @@ pub fn validate_source(source: &str) -> Result<()> {
 
 /// Return the exact form only after validation. Keep network identifiers
 /// out of the editable draft, diagnostics and preview.
-pub fn payload(fields: &Fields, catalog: &Catalog, nets: &Networks) -> Result<Fields> {
-    validate_mode(fields)?;
+pub fn payload(kind: Kind, fields: &Fields, catalog: &Catalog, nets: &Networks) -> Result<Fields> {
     let mut f = fields.clone();
+    match kind {
+        Kind::Test => validate_sprt(&mut f)?,
+        Kind::DataGen => validate_datagen(&f)?,
+    }
     for side in ["dev", "base"] {
         let branch = &f[&format!("{side}_branch")];
         ensure!(!branch.trim().is_empty(), "Missing --{side} branch");
@@ -264,7 +307,8 @@ pub fn payload(fields: &Fields, catalog: &Catalog, nets: &Networks) -> Result<Fi
         f.insert(key.clone(), network_id(nets, &f[&key])?);
     }
     ensure!(
-        catalog.books.contains_key(&f["book_name"]),
+        (kind == Kind::DataGen && f["book_name"] == "NONE")
+            || catalog.books.contains_key(&f["book_name"]),
         "Missing or unknown opening book. Use --book NAME"
     );
     ensure!(
@@ -278,19 +322,6 @@ pub fn payload(fields: &Fields, catalog: &Catalog, nets: &Networks) -> Result<Fi
         );
     }
     ensure!(f["priority"].parse::<i32>().is_ok(), "Invalid priority");
-    for key in ["test_bounds", "test_confidence"] {
-        let [a, b] = pair(&f[key]).with_context(|| format!("Invalid {key}"))?;
-        if key == "test_bounds" {
-            ensure!(a < b, "Lower SPRT bound must be below upper bound");
-        } else {
-            ensure!(
-                a > 0.0 && a < 1.0 && b > 0.0 && b < 1.0,
-                "Confidence probabilities must be between 0 and 1"
-            );
-        }
-        // Upstream requires exactly one space after the comma.
-        f.insert(key.into(), format!("[{a}, {b}]"));
-    }
     ensure!(
         matches!(&*f["scale_method"], "DEV" | "BASE" | "BOTH"),
         "Invalid scale_method"
@@ -322,4 +353,43 @@ pub fn payload(fields: &Fields, catalog: &Catalog, nets: &Networks) -> Result<Fi
     ensure!(WIN.is_match(&f["win_adj"]), "Invalid win adjudication");
     ensure!(DRAW.is_match(&f["draw_adj"]), "Invalid draw adjudication");
     Ok(f)
+}
+
+fn validate_sprt(f: &mut Fields) -> Result<()> {
+    validate_mode(f)?;
+    for key in ["test_bounds", "test_confidence"] {
+        let [a, b] = pair(&f[key]).with_context(|| format!("Invalid {key}"))?;
+        if key == "test_bounds" {
+            ensure!(a < b, "Lower SPRT bound must be below upper bound");
+        } else {
+            ensure!(
+                a > 0.0 && a < 1.0 && b > 0.0 && b < 1.0,
+                "Confidence probabilities must be between 0 and 1"
+            );
+        }
+        // Upstream requires exactly one space after the comma.
+        f.insert(key.into(), format!("[{a}, {b}]"));
+    }
+    Ok(())
+}
+
+fn validate_datagen(f: &Fields) -> Result<()> {
+    ensure!(
+        f["datagen_max_games"].parse::<i64>().is_ok_and(|n| n > 0),
+        "Set a positive game target with --games COUNT"
+    );
+    let args = &f["datagen_custom_genfens"];
+    ensure!(
+        args.chars().count() <= 256 && !args.contains('"') && !args.chars().any(char::is_control),
+        "Genfens arguments must be at most 256 characters without double quotes or control characters"
+    );
+    ensure!(
+        matches!(&*f["datagen_play_reverses"], "YES" | "NO"),
+        "Play reverses must be YES or NO"
+    );
+    ensure!(
+        matches!(&*f["upload_pgns"], "COMPACT" | "VERBOSE"),
+        "DataGen requires --upload-pgns COMPACT or VERBOSE"
+    );
+    Ok(())
 }

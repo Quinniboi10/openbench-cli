@@ -7,7 +7,7 @@ pub(super) use dashboard::print_table;
 pub(super) use inspection::print_test;
 
 use super::{
-    Test,
+    Kind, Test,
     history::History,
     print_lines, signed, span, state_tone, tone,
     watch::{Graph, Watch},
@@ -156,6 +156,25 @@ fn speed(history: &History) -> String {
         .map_or_else(|| "—".into(), |rate| format!("{rate:.1}"))
 }
 
+fn hourly(history: &History) -> String {
+    history
+        .hourly()
+        .map_or_else(|| "—".into(), |r| count(r.round() as u64))
+}
+
+fn eta(history: &History, remaining: u64) -> String {
+    history.eta(remaining).map_or_else(
+        || "ETA —".into(),
+        |s| {
+            if s >= 86400 {
+                format!("ETA ~{}d {:02}h", s / 86400, s / 3600 % 24)
+            } else {
+                format!("ETA ~{}", duration(s))
+            }
+        },
+    )
+}
+
 fn header(w: &Watch<'_>, width: usize, now: Instant) -> Line<'static> {
     let age = now.duration_since(w.last_update);
     let wait = w.next.saturating_duration_since(now).as_secs_f64().ceil() as u64;
@@ -180,7 +199,15 @@ fn header(w: &Watch<'_>, width: usize, now: Instant) -> Line<'static> {
     let mut left = if width < 42 && w.test.is_some() {
         Line::default()
     } else {
-        Line::from("OpenBench".fg(ui::BLUE).bold())
+        Line::from(
+            if w.kind == Kind::DataGen {
+                "DataGen"
+            } else {
+                "OpenBench"
+            }
+            .fg(ui::BLUE)
+            .bold(),
+        )
     };
     if width >= 45 && (w.test.is_none() || width >= 54) {
         left += Span::raw("  /  ").fg(RULE);

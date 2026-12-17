@@ -3,7 +3,7 @@ mod fields;
 use crate::{
     Mode,
     api::{Api, Catalog, Engine, Fields, Networks},
-    cli::{New, Settings},
+    cli::{Kind, New, Settings},
     config::{self, Config, Profile},
     git::{Repo, Revision},
     plain,
@@ -51,9 +51,9 @@ fn engine_name(
 }
 
 fn preset_names(engine: &Engine) -> Vec<String> {
-    let mut names: Vec<_> = engine.test_presets.keys().cloned().collect();
+    let mut names: Vec<_> = engine.presets.keys().cloned().collect();
     names.sort_by_key(|key| {
-        let p = &engine.test_presets[key];
+        let p = &engine.presets[key];
         (
             p.contains_key("owner"),
             p.get("index").and_then(|v| v.as_u64()).unwrap_or(u64::MAX),
@@ -65,7 +65,7 @@ fn preset_names(engine: &Engine) -> Vec<String> {
 fn sprt_names(engine: &Engine) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for name in preset_names(engine) {
-        let settings = fields::preset(&engine.test_presets[&name])?;
+        let settings = fields::preset(Kind::Test, &engine.presets[&name])?;
         if fields::validate_mode(&settings).is_ok() {
             names.push(name);
         }
@@ -81,29 +81,42 @@ pub fn presets(
     api: &mut Api,
     cfg: &Config,
     mode: Mode,
+    kind: Kind,
     engine: Option<String>,
     preset: Option<String>,
 ) -> Result<()> {
     api.use_personal_presets()?;
     let catalog = api.catalog()?;
     let name = engine_name(mode, &catalog, &Repo::discover(&cfg.git), engine.as_deref())?;
-    let engine = api.engine(&name)?;
+    let engine = api.engine(&name, kind)?;
     let names = preset_names(&engine);
     if let Some(preset) = preset {
         let selected = select_name("preset", &names, &preset)?;
         let mut settings = Fields::new();
-        if let Some(default) = engine.test_presets.get("default") {
-            settings = fields::preset(default)?;
+        if let Some(default) = engine.presets.get("default") {
+            settings = fields::preset(kind, default)?;
         }
-        settings.extend(fields::preset(&engine.test_presets[&selected])?);
+        settings.extend(fields::preset(kind, &engine.presets[&selected])?);
+        if kind == Kind::DataGen && settings.keys().any(|key| key.ends_with("_network")) {
+            fields::network_names(&mut settings, &api.networks(&name)?);
+        }
         println!("{} / {}", plain(&name), plain(&selected));
         for (k, v) in settings {
             println!("  {k:<20} {}", plain(&v));
         }
     } else {
-        println!("{} / Test presets", plain(&name));
+        let label = if kind == Kind::Test {
+            "Test"
+        } else {
+            "DataGen"
+        };
+        println!("{} / {label} presets", plain(&name));
+        if kind == Kind::DataGen && names.is_empty() {
+            println!("  No server presets. Use openbench datagen new --games COUNT");
+        }
         for p in names {
-            let fixed = fields::validate_mode(&fields::preset(&engine.test_presets[&p])?).is_err();
+            let fixed = kind == Kind::Test
+                && fields::validate_mode(&fields::preset(kind, &engine.presets[&p])?).is_err();
             println!(
                 "  {}{}",
                 plain(&p),
@@ -135,6 +148,7 @@ fn preference(key: &str, layers: &[(&str, Option<&str>)]) -> Option<String> {
 }
 
 struct Inputs<'a> {
+    kind: Kind,
     repo: &'a Repo,
     engine_name: &'a str,
     engine: &'a Engine,
@@ -146,6 +160,7 @@ struct Inputs<'a> {
 }
 
 struct Draft {
+    kind: Kind,
     values: Fields,
     dev: Revision,
     base: Revision,
@@ -154,7 +169,7 @@ struct Draft {
 
 impl Inputs<'_> {
     fn resolve(&self, preset: &str, edits: &Fields) -> Result<Draft> {
-        let mut values = fields::defaults(self.engine, self.nets)?;
+        let mut values = fields::defaults(self.kind, self.engine, self.nets)?;
         values.insert(
             "dev_branch".into(),
             self.repo.current.clone().unwrap_or_default(),
@@ -167,14 +182,23 @@ impl Inputs<'_> {
             values.insert(format!("{side}_engine"), self.engine_name.to_owned());
             values.insert(format!("{side}_repo"), self.engine.source.clone());
         }
-        if let Some(default) = self.engine.test_presets.get("default") {
-            values.extend(fields::preset(default)?);
+        let mut settings = Fields::new();
+        if let Some(default) = self.engine.presets.get("default") {
+            let defaults = fields::preset(self.kind, default)?;
+            if self.kind == Kind::Test {
+                values.extend(defaults);
+            } else {
+                settings.extend(defaults);
+            }
+        }
+        settings.extend(fields::preset(self.kind, &self.engine.presets[preset])?);
+        if self.kind == Kind::DataGen {
+            fields::network_names(&mut settings, self.nets);
         }
         let mut preferences = Fields::new();
         if let Some(base) = self.base {
             preferences.insert("base_branch".into(), base.into());
         }
-        let settings = fields::preset(&self.engine.test_presets[preset])?;
         let mut warnings = vec![];
         let mut sources = std::collections::BTreeMap::new();
         for (source, layer) in [
@@ -196,7 +220,18 @@ impl Inputs<'_> {
                 values.insert(key.clone(), v.clone());
             }
         }
-        fields::validate_mode(&values)?;
+        if self.kind == Kind::DataGen {
+            // Self-play follows the final dev settings, including edits made in review.
+            for suffix in ["branch", "network", "options", "time_control"] {
+                let key = format!("base_{suffix}");
+                if !sources.contains_key(&key) {
+                    values.insert(key, values[&format!("dev_{suffix}")].clone());
+                }
+            }
+        } else {
+            fields::validate_mode(&values)?;
+        }
+        let self_play = self.kind == Kind::DataGen && values["dev_branch"] == values["base_branch"];
         let mut revision = |side: &str| -> Result<Revision> {
             let branch = &values[&format!("{side}_branch")];
             if branch.is_empty() {
@@ -220,17 +255,25 @@ impl Inputs<'_> {
             Ok(rev)
         };
         let dev = revision("dev")?;
-        let base = revision("base")?;
+        let base = if self_play {
+            if !sources.contains_key("base_bench") {
+                values.insert("base_bench".into(), values["dev_bench"].clone());
+            }
+            dev.clone()
+        } else {
+            revision("base")?
+        };
         if !sources.contains_key("info") {
             values.insert("info".into(), dev.subject.clone().unwrap_or_default());
         }
         if self.repo.dirty {
             warnings.push("Uncommitted changes will not be tested".into());
         }
-        if !self.repo.warnings.is_empty() && !sources.contains_key("base_branch") {
+        if self.kind == Kind::Test && !sources.contains_key("base_branch") {
             warnings.extend(self.repo.warnings.iter().cloned());
         }
         Ok(Draft {
+            kind: self.kind,
             values,
             dev,
             base,
@@ -247,6 +290,15 @@ impl Draft {
             ("", "Repository".into(), f["dev_repo"].clone()),
             ("preset", "Preset".into(), preset.to_owned()),
         ];
+        if self.kind == Kind::DataGen {
+            for (key, label) in [
+                ("datagen_max_games", "Game target"),
+                ("datagen_play_reverses", "Play reverses"),
+                ("datagen_custom_genfens", "Genfens arguments"),
+            ] {
+                rows.push((key, label.into(), f[key].clone()));
+            }
+        }
         for (key, label, revision) in [
             ("dev_branch", "Development", &self.dev),
             ("base_branch", "Base", &self.base),
@@ -281,10 +333,11 @@ impl Draft {
             ("win_adj", "Win adjudication"),
             ("draw_adj", "Draw adjudication"),
         ] {
-            let value = if f[key].is_empty() && key.ends_with("_network") {
+            let Some(value) = f.get(key) else { continue };
+            let value = if value.is_empty() && key.ends_with("_network") {
                 "(none)".into()
             } else {
-                f[key].clone()
+                value.clone()
             };
             rows.push((key, label.into(), value));
         }
@@ -292,15 +345,23 @@ impl Draft {
     }
 
     fn print(&self, server: &str, preset: &str) {
-        println!("OpenBench  /  {server}  /  SPRT dry run");
+        let label = if self.kind == Kind::Test {
+            "SPRT"
+        } else {
+            "DataGen"
+        };
+        println!("OpenBench  /  {server}  /  {label} dry run");
         for (_, label, value) in self.rows(preset) {
             println!("  {label:<20} {}", plain(&value));
         }
-        println!("No test submitted. Server acceptance and worker availability are unverified.");
+        println!(
+            "No {} submitted. Server acceptance and worker availability are unverified.",
+            self.kind.noun()
+        );
     }
 
     fn payload(&self, inputs: &Inputs, mode: Mode, dry_run: bool) -> Result<Fields> {
-        let mut form = fields::payload(&self.values, inputs.catalog, inputs.nets)?;
+        let mut form = fields::payload(self.kind, &self.values, inputs.catalog, inputs.nets)?;
         for (side, rev) in [("dev", &self.dev), ("base", &self.base)] {
             if rev.unpublished {
                 ensure!(
@@ -334,19 +395,29 @@ fn review(
     loop {
         let draft = inputs.resolve(preset, edits)?;
         let validation = draft.payload(inputs, mode, dry_run);
+        let needs_games = draft
+            .values
+            .get("datagen_max_games")
+            .is_some_and(String::is_empty);
         let mut rows = vec![(
             "action",
-            if validation.is_err() {
+            if needs_games {
+                "Set game target"
+            } else if validation.is_err() {
                 "Fix errors to continue"
             } else if dry_run {
                 "Finish preview"
+            } else if inputs.kind == Kind::DataGen {
+                "Submit DataGen"
             } else {
                 "Submit SPRT test"
             }
             .into(),
             server.to_owned(),
         )];
-        if let Err(e) = &validation {
+        if let Err(e) = &validation
+            && !needs_games
+        {
             rows.push(("", format!("! {e}"), String::new()));
         }
         for w in &draft.warnings {
@@ -359,6 +430,8 @@ fn review(
             .collect::<Vec<_>>();
         let title = if dry_run {
             "Dry run · no submission"
+        } else if inputs.kind == Kind::DataGen {
+            "New DataGen · select a field to edit"
         } else {
             "New test · select a field to edit"
         };
@@ -369,13 +442,22 @@ fn review(
         let (key, label, _) = &rows[i];
         let value = match *key {
             "action" if validation.is_ok() => return Ok(Some(draft)),
+            "action" if needs_games => {
+                if let Some(games) = screen.edit("Game target", "")? {
+                    edits.insert("datagen_max_games".into(), games);
+                }
+                continue;
+            }
             "action" => {
                 pos = 1;
                 continue;
             }
             "" => continue,
             "preset" => {
-                let choices = sprt_names(inputs.engine)?;
+                let choices = match inputs.kind {
+                    Kind::Test => sprt_names(inputs.engine)?,
+                    Kind::DataGen => preset_names(inputs.engine),
+                };
                 if let Some(p) = screen.choose("Preset", &choices, preset)? {
                     *preset = p;
                 }
@@ -388,9 +470,19 @@ fn review(
                     .choose(label, &names, &draft.values[*key])?
                     .map(|s| if s == "(none)" { String::new() } else { s })
             }
-            "book_name" => screen.choose(
+            "book_name" => {
+                let mut choices = inputs.catalog.books.keys().cloned().collect::<Vec<_>>();
+                if inputs.kind == Kind::DataGen && !inputs.catalog.books.contains_key("NONE") {
+                    choices.insert(0, "NONE".into());
+                }
+                screen.choose(label, &choices, &draft.values[*key])?
+            }
+            "datagen_play_reverses" => {
+                screen.choose(label, &["NO".into(), "YES".into()], &draft.values[*key])?
+            }
+            "upload_pgns" if inputs.kind == Kind::DataGen => screen.choose(
                 label,
-                &inputs.catalog.books.keys().cloned().collect::<Vec<_>>(),
+                &["COMPACT".into(), "VERBOSE".into()],
                 &draft.values[*key],
             )?,
             _ => screen.edit(label, &draft.values[*key])?,
@@ -403,18 +495,19 @@ fn review(
     }
 }
 
-pub fn run(
+pub fn run<T: clap::Args + Default + serde::Serialize + serde::de::DeserializeOwned>(
     api: &mut Api,
     cfg: &Config,
     server: &str,
     profile: &Profile,
     mode: Mode,
-    new: New,
+    kind: Kind,
+    new: New<T>,
 ) -> Result<()> {
     if !new.dry_run {
         mode.authorize_write()?;
     }
-    let file: Settings = if let Some(path) = new.config {
+    let file: Settings<T> = if let Some(path) = new.config {
         config::read(&path)?
     } else {
         Settings::default()
@@ -433,17 +526,26 @@ pub fn run(
         ],
     );
     let name = engine_name(mode, &catalog, &repo, explicit.as_deref())?;
-    let mut engine = api.engine(&name)?;
+    let mut engine = api.engine(&name, kind)?;
     let rule = cfg.engines.get(&name);
+    let (global, server_preset, engine_preset) = match kind {
+        Kind::Test => (
+            &cfg.default_preset,
+            &profile.default_preset,
+            rule.and_then(|r| r.default_preset.as_deref()),
+        ),
+        Kind::DataGen => (
+            &cfg.default_datagen_preset,
+            &profile.default_datagen_preset,
+            rule.and_then(|r| r.default_datagen_preset.as_deref()),
+        ),
+    };
     let selection = preference(
         "preset",
         &[
-            ("global config", cfg.default_preset.as_deref()),
-            ("server config", profile.default_preset.as_deref()),
-            (
-                "engine config",
-                rule.and_then(|r| r.default_preset.as_deref()),
-            ),
+            ("global config", global.as_deref()),
+            ("server config", server_preset.as_deref()),
+            ("engine config", engine_preset),
             ("experiment", file.preset.as_deref()),
             ("CLI", cli.preset.as_deref()),
         ],
@@ -452,36 +554,43 @@ pub fn run(
     // session, so only authenticate a preview if the public list is insufficient.
     if new.dry_run
         && selection.as_ref().map_or(mode.interactive, |p| {
-            !engine
-                .test_presets
-                .keys()
-                .any(|n| n.eq_ignore_ascii_case(p))
+            !engine.presets.keys().any(|n| n.eq_ignore_ascii_case(p))
         })
     {
         api.use_personal_presets()?;
-        engine = api.engine(&name)?;
+        engine = api.engine(&name, kind)?;
     }
     fields::validate_source(&engine.source)?;
+    if kind == Kind::DataGen {
+        engine.presets.entry("default".into()).or_default();
+    }
     let names = preset_names(&engine);
     let mut preset = match selection {
         Some(p) => select_name("preset", &names, &p)?,
+        None if kind == Kind::DataGen => "default".into(),
         None if mode.interactive => ui::pick(mode, "Select SPRT preset", &sprt_names(&engine)?)?,
         None => bail!("Missing preset. Use --preset NAME or set default_preset"),
     };
-    fields::validate_mode(&fields::preset(&engine.test_presets[&preset])?)?;
+    if kind == Kind::Test {
+        fields::validate_mode(&fields::preset(kind, &engine.presets[&preset])?)?;
+    }
     let inputs = Inputs {
+        kind,
         repo: &repo,
         engine_name: &name,
         engine: &engine,
         nets: &api.networks(&name)?,
         catalog: &catalog,
-        base: rule.and_then(|r| r.base.as_deref()),
+        base: rule
+            .filter(|_| kind == Kind::Test)
+            .and_then(|r| r.base.as_deref()),
         cli: fields::settings(&cli)?,
         file: fields::settings(&file)?,
     };
     let initial = inputs.resolve(&preset, &Fields::new())?;
     let mut edits = Fields::new();
-    if cfg.git.detect_base
+    if kind == Kind::Test
+        && cfg.git.detect_base
         && inputs.base.is_none()
         && !inputs.file.contains_key("base_branch")
         && !inputs.cli.contains_key("base_branch")
@@ -532,9 +641,14 @@ pub fn run(
         return Ok(());
     }
     api.require_login()?;
-    api.create(&form)?;
+    api.create(kind, &form)?;
+    let label = if kind == Kind::Test {
+        "SPRT test"
+    } else {
+        "DataGen"
+    };
     println!(
-        "Submitted SPRT test on {server} for {} ({} vs {}).",
+        "Submitted {label} on {server} for {} ({} vs {}).",
         plain(&name),
         plain(&form["dev_branch"]),
         plain(&form["base_branch"])

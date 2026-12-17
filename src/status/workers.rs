@@ -1,6 +1,6 @@
 //! Derive per-test capacity from a single worker directory. The index totals
 //! include other workloads, and the workload API doesn't report thread counts.
-use super::{selector, test_id, text};
+use super::{Kind, selector, text, workload_id};
 use anyhow::{Result, ensure};
 use scraper::Html;
 use std::collections::HashMap;
@@ -58,7 +58,7 @@ impl Workers {
         self.0.get(&id).copied().unwrap_or_default()
     }
 
-    pub fn parse(page: &Html) -> Result<Self> {
+    pub fn parse(page: &Html, kind: Kind) -> Result<Self> {
         let mut workers = Self::default();
         let mut recognized = page
             .select(&selector("#live-workers .tests-empty"))
@@ -91,7 +91,7 @@ impl Workers {
                 let fields: Vec<_> = row.select(&cells).collect();
                 let Some(id) = fields
                     .get(job)
-                    .and_then(|c| c.select(&links).find_map(test_id))
+                    .and_then(|c| c.select(&links).find_map(|a| workload_id(a, kind)))
                 else {
                     continue;
                 };
@@ -131,12 +131,23 @@ mod tests {
     #[test]
     fn totals_are_per_test_and_weighted_by_threads_on_both_layouts() {
         for html in [MACHINES, WORKERS] {
-            let directory = Workers::parse(&Html::parse_document(html)).unwrap();
+            let page = Html::parse_document(html);
+            let directory = Workers::parse(&page, Kind::Test).unwrap();
             let t = directory.for_test(1);
             assert_eq!(t.workers, 2);
             assert_eq!(t.threads, Some(32));
             assert!((t.mnps.unwrap() - 31.6).abs() < 1e-6);
             assert_eq!(directory.for_test(4), Capacity::default());
+            let datagens = Workers::parse(&page, Kind::DataGen).unwrap();
+            assert_eq!(datagens.for_test(1), Capacity::default());
+            assert_eq!(
+                datagens.for_test(4),
+                Capacity {
+                    workers: 1,
+                    threads: Some(32),
+                    mnps: Some(80.0)
+                }
+            );
             assert_eq!(
                 directory.for_test(5),
                 Capacity {
@@ -151,7 +162,7 @@ mod tests {
     #[test]
     fn incomplete_benchmarks_never_report_a_partial_total() {
         let one_missing = WORKERS.replacen("900Knps", "—", 1);
-        let t = Workers::parse(&Html::parse_document(&one_missing))
+        let t = Workers::parse(&Html::parse_document(&one_missing), Kind::Test)
             .unwrap()
             .for_test(1);
         assert_eq!(
@@ -163,7 +174,7 @@ mod tests {
             }
         );
         let missing_threads = MACHINES.replace("<td>8</td>", "<td>?</td>");
-        let t = Workers::parse(&Html::parse_document(&missing_threads))
+        let t = Workers::parse(&Html::parse_document(&missing_threads), Kind::Test)
             .unwrap()
             .for_test(1);
         assert_eq!(
@@ -183,8 +194,8 @@ mod tests {
     fn empty_and_inaccessible_directories_are_distinct() {
         let empty =
             "<div id='live-workers'><div class='tests-empty'>No workers connected</div></div>";
-        let page = Workers::parse(&Html::parse_document(empty)).unwrap();
+        let page = Workers::parse(&Html::parse_document(empty), Kind::Test).unwrap();
         assert_eq!(page.for_test(1), Capacity::default());
-        assert!(Workers::parse(&Html::parse_document("<p>Sign in</p>")).is_err());
+        assert!(Workers::parse(&Html::parse_document("<p>Sign in</p>"), Kind::Test).is_err());
     }
 }

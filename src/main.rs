@@ -2,6 +2,7 @@ mod api;
 mod cli;
 mod config;
 mod create;
+mod download;
 mod git;
 mod server;
 mod shashin;
@@ -10,7 +11,7 @@ mod ui;
 
 use anyhow::{Result, ensure};
 use clap::Parser;
-use cli::{Cli, Command};
+use cli::{Cli, Command, DataGenCommand, Kind};
 use config::{Color, Config};
 use std::{
     env,
@@ -70,22 +71,40 @@ fn run() -> Result<()> {
             {
                 eprintln!("warning: server '{name}' (CLI) overrides '{default}' (global config)");
             }
-            let interactive = mode.interactive && !matches!(&cmd, Command::Status(s) if s.json);
+            let kind = if matches!(cmd, Command::Datagen(_)) {
+                Kind::DataGen
+            } else {
+                Kind::Test
+            };
+            let interactive = mode.interactive
+                && !matches!(&cmd, Command::Status(s) | Command::Datagen(DataGenCommand::Status(s)) if s.json);
             let mut api = api::Api::new(profile, interactive)?;
             match cmd {
-                Command::Presets { engine, name } => {
-                    create::presets(&mut api, &cfg, mode, engine, name)
+                Command::Presets { engine, name }
+                | Command::Datagen(DataGenCommand::Presets { engine, name }) => {
+                    create::presets(&mut api, &cfg, mode, kind, engine, name)
                 }
-                Command::New(new) => create::run(&mut api, &cfg, name, profile, mode, *new),
-                Command::Status(options) => status::run(
-                    api,
-                    name,
-                    profile,
-                    mode,
-                    options,
-                    cfg.display.refresh_interval,
-                ),
-                Command::Stop { id } => status::stop(&mut api, name, mode, id.get()),
+                Command::New(new) => create::run(&mut api, &cfg, name, profile, mode, kind, *new),
+                Command::Datagen(DataGenCommand::New(new)) => {
+                    create::run(&mut api, &cfg, name, profile, mode, kind, *new)
+                }
+                Command::Status(options) | Command::Datagen(DataGenCommand::Status(options)) => {
+                    status::run(
+                        api,
+                        name,
+                        profile,
+                        mode,
+                        kind,
+                        options,
+                        cfg.display.refresh_interval,
+                    )
+                }
+                Command::Stop { id } | Command::Datagen(DataGenCommand::Stop { id }) => {
+                    status::stop(&mut api, name, mode, kind, id.get())
+                }
+                Command::Datagen(DataGenCommand::Download { id, output }) => {
+                    download::run(&mut api, id.get(), output)
+                }
                 _ => unreachable!(),
             }
         }

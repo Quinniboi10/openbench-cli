@@ -6,12 +6,13 @@ mod workers;
 use crate::{
     Mode,
     api::{Api, selector},
-    cli::Status,
+    cli::{Kind, Status},
     config::Profile,
     plain, ui,
 };
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::style::{Color as TermColor, Stylize};
+use history::History;
 use ratatui::{
     style::Color,
     text::{Line, Span},
@@ -20,10 +21,11 @@ use regex::Regex;
 use scraper::{ElementRef, Html};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     io::{self, IsTerminal, Write},
     num::NonZeroU32,
     sync::LazyLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize, Serialize)]
@@ -66,6 +68,16 @@ struct Test {
     lowerllr: f64,
     currentllr: f64,
     upperllr: f64,
+    #[serde(flatten, skip_serializing)]
+    datagen: Generation,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Generation {
+    book_name: Option<String>,
+    upload_pgns: Option<String>,
+    genfens_args: Option<String>,
+    play_reverses: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -77,6 +89,8 @@ struct Summary {
     state: &'static str,
     test_mode: String,
     games: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_games: Option<u64>,
     elo: Option<f64>,
     llr: Option<f64>,
     #[serde(skip)]
@@ -84,9 +98,19 @@ struct Summary {
 }
 
 impl Test {
+    fn is_datagen(&self) -> bool {
+        self.test_mode == "DATAGEN"
+    }
+
     fn state(&self) -> &'static str {
         if self.deleted {
             "Deleted"
+        } else if self.is_datagen() && self.finished {
+            if self.games >= self.max_games {
+                "Completed"
+            } else {
+                "Stopped"
+            }
         } else if self.passed {
             "Passed"
         } else if self.failed {
@@ -101,7 +125,7 @@ impl Test {
     }
 
     fn elo(&self) -> Option<f64> {
-        if self.state() == "Pending" {
+        if self.is_datagen() || self.state() == "Pending" {
             return None;
         }
         if self.use_tri {
@@ -110,6 +134,47 @@ impl Test {
             elo(&self.penta)
         }
     }
+
+    fn json(&self, history: &mut History) -> Result<serde_json::Value> {
+        let mut value = serde_json::to_value(self)?;
+        value["state"] = self.state().into();
+        if self.is_datagen() {
+            let fields = value.as_object_mut().unwrap();
+            for key in [
+                "elolower",
+                "eloupper",
+                "lowerllr",
+                "currentllr",
+                "upperllr",
+                "passed",
+                "failed",
+            ] {
+                fields.remove(key);
+            }
+            if let serde_json::Value::Object(settings) = serde_json::to_value(&self.datagen)? {
+                fields.extend(settings);
+            }
+            history.observe_test(self, Instant::now());
+            generation_progress(&mut value, history, self.max_games, self.state());
+        } else {
+            value["elo"] = self.elo().into();
+        }
+        Ok(value)
+    }
+}
+
+fn generation_progress(value: &mut serde_json::Value, history: &History, target: u64, state: &str) {
+    let games = history.points.back().map(|s| s.games);
+    value["progress_percent"] = games.map(|n| percent(n, target)).into();
+    value["games_per_hour"] = history.hourly().into();
+    let eta = games
+        .filter(|_| state == "Running")
+        .and_then(|n| history.eta(target.saturating_sub(n)));
+    value["eta_seconds"] = eta.into();
+}
+
+fn percent(games: u64, target: u64) -> f64 {
+    100.0 * games.min(target) as f64 / target as f64
 }
 
 fn elo(counts: &[u64]) -> Option<f64> {
@@ -128,7 +193,7 @@ fn elo(counts: &[u64]) -> Option<f64> {
 
 // Workload listings have no JSON endpoint. Follow the section headings
 // and workload links in document order, regardless of table boundaries.
-fn summaries(page: &Html, mine: Option<&str>) -> Result<Vec<Summary>> {
+fn summaries(page: &Html, kind: Kind, mine: Option<&str>) -> Result<Vec<Summary>> {
     let link = selector("a[href]");
     let engine = selector(".owner-engine, .test-engine");
     let stats = selector(".statblock");
@@ -150,11 +215,17 @@ fn summaries(page: &Html, mine: Option<&str>) -> Result<Vec<Summary>> {
         }
         // Ignore column headings, priority groups, and test notes.
         let stat = row.select(&stats).next();
-        let Some((id, name)) = row.select(&link).find_map(|a| Some((test_id(a)?, text(a)))) else {
+        let Some((id, name)) = row
+            .select(&link)
+            .find_map(|a| Some((workload_id(a, kind)?, text(a))))
+        else {
             if stat.is_none()
                 || row.select(&link).any(|a| {
                     a.attr("href")
-                        .is_some_and(|s| s.starts_with("/tune/") || s.starts_with("/datagen/"))
+                        .and_then(|s| s.trim_matches('/').split_once('/'))
+                        .is_some_and(|(path, _)| {
+                            matches!(path, "tune" | "test" | "datagen") && path != kind.path()
+                        })
                 })
             {
                 continue;
@@ -172,7 +243,10 @@ fn summaries(page: &Html, mine: Option<&str>) -> Result<Vec<Summary>> {
         }
         let engine = text(row.select(&engine).next().context("Missing test engine")?);
         let stat = text(stat.context("Missing OpenBench statistics")?);
-        let stats = parse_stats(&stat, state == "Pending")?;
+        let stats = match kind {
+            Kind::Test => parse_stats(&stat, state == "Pending")?,
+            Kind::DataGen => generation_stats(&stat, state == "Pending")?,
+        };
         tests.push(Summary {
             id,
             name,
@@ -181,6 +255,7 @@ fn summaries(page: &Html, mine: Option<&str>) -> Result<Vec<Summary>> {
             state,
             test_mode: stats.mode.into(),
             games: stats.games,
+            max_games: stats.max_games,
             elo: stats.elo,
             llr: stats.llr,
             tri: stats.tri,
@@ -189,12 +264,12 @@ fn summaries(page: &Html, mine: Option<&str>) -> Result<Vec<Summary>> {
     bail!("Incomplete OpenBench test list (missing Finished section)")
 }
 
-fn test_id(link: ElementRef<'_>) -> Option<u64> {
-    link.attr("href")?
-        .trim_matches('/')
-        .strip_prefix("test/")?
-        .parse()
-        .ok()
+fn workload_id(link: ElementRef<'_>, kind: Kind) -> Option<u64> {
+    let (path, id) = link.attr("href")?.trim_matches('/').split_once('/')?;
+    if path != kind.path() {
+        return None;
+    }
+    id.parse().ok()
 }
 
 fn text(node: ElementRef<'_>) -> String {
@@ -205,9 +280,29 @@ fn text(node: ElementRef<'_>) -> String {
 struct Stats {
     mode: &'static str,
     games: Option<u64>,
+    max_games: Option<u64>,
     elo: Option<f64>,
     llr: Option<f64>,
     tri: Option<[u64; 3]>,
+}
+
+fn generation_stats(stat: &str, pending: bool) -> Result<Stats> {
+    // With reverse games the server shows pentanomial counts instead of W/L/D.
+    // The Generated line is present in both formats.
+    static GENERATED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"Generated\s+([0-9]+)\s*/\s*([0-9]+)\s+Games\b").unwrap());
+    let counts = GENERATED
+        .captures(stat)
+        .context("Invalid DataGen statistics")?;
+    let games = counts[1].parse()?;
+    let target = counts[2].parse()?;
+    ensure!(target > 0, "Invalid DataGen game target");
+    Ok(Stats {
+        mode: "DATAGEN",
+        games: (!pending).then_some(games),
+        max_games: Some(target),
+        ..Stats::default()
+    })
 }
 
 fn parse_stats(stat: &str, pending: bool) -> Result<Stats> {
@@ -237,6 +332,7 @@ fn parse_stats(stat: &str, pending: bool) -> Result<Stats> {
     Ok(Stats {
         mode,
         games: Some(games),
+        max_games: None,
         elo: rating,
         llr: sprt.then_some(metric),
         tri: Some(tri),
@@ -257,9 +353,9 @@ fn tone(value: Option<f64>) -> Color {
 
 fn state_tone(s: &str) -> Color {
     match s {
-        "Passed" => ui::GREEN,
+        "Passed" | "Completed" => ui::GREEN,
         "Failed" | "Deleted" => ui::RED,
-        "Pending" => ui::YELLOW,
+        "Pending" | "Stopped" => ui::YELLOW,
         _ => ui::BLUE,
     }
 }
@@ -276,31 +372,38 @@ fn abbreviated(s: &str, n: usize) -> String {
     }
 }
 
-fn table(name: &str, tests: &[Summary]) -> Vec<Line<'static>> {
+fn table(name: &str, kind: Kind, tests: &[Summary]) -> Vec<Line<'static>> {
     // Reserve the right side for statistics on an 80-column terminal.
     let width = if io::stdout().is_terminal() {
         crossterm::terminal::size().map_or(80, |s| s.0 as usize)
     } else {
         100
     };
-    let branch_width = width.saturating_sub(64).clamp(10, 42);
+    let branch_width = width
+        .saturating_sub(if kind == Kind::DataGen { 70 } else { 64 })
+        .clamp(10, 42);
+    let stats = match kind {
+        Kind::Test => format!("{:>8} {:>8} {:>7}", "Games", "Elo", "LLR"),
+        Kind::DataGen => format!("{:>10} {:>10} {:>8}", "Games", "Target", "Progress"),
+    };
     let mut lines = vec![
         Line::from(span(
             format!(
-                "OpenBench  /  {name}    {} {}",
+                "OpenBench  /  {name}    {} {}{}",
                 tests.len(),
-                if tests.len() == 1 { "test" } else { "tests" }
+                kind.noun(),
+                if tests.len() == 1 { "" } else { "s" }
             ),
             ui::BLUE,
         )),
         Line::default(),
         Line::from(format!(
-            "{:>6}  {:10} {:branch_width$} {:10} {:7} {:>8} {:>8} {:>7}",
-            "ID", "Engine", "Branch", "Author", "State", "Games", "Elo", "LLR"
+            "{:>6}  {:10} {:branch_width$} {:10} {:7} {stats}",
+            "ID", "Engine", "Branch", "Author", "State"
         )),
     ];
     for t in tests {
-        lines.push(Line::from(vec![
+        let mut line = Line::from(vec![
             Span::raw(plain(&format!(
                 "{:>6}  {:10} {:branch_width$} {:10} ",
                 t.id,
@@ -309,15 +412,42 @@ fn table(name: &str, tests: &[Summary]) -> Vec<Line<'static>> {
                 abbreviated(&t.author, 10)
             ))),
             span(format!("{:7}", t.state), state_tone(t.state)),
-            Span::raw(format!(
-                " {:>8}",
-                t.games.map_or_else(|| "—".into(), |n| n.to_string())
-            )),
-            span(format!(" {:>8}", signed(t.elo)), tone(t.elo)),
-            span(format!(" {:>7}", signed(t.llr)), tone(t.llr)),
-        ]));
+        ]);
+        let games = t.games.map_or_else(|| "—".into(), |n| n.to_string());
+        if let Some(target) = t.max_games {
+            line += Span::raw(format!(" {games:>10} {target:>10}"));
+            line += span(format!(" {:>8}", t.progress()), ui::BLUE);
+        } else {
+            line += Span::raw(format!(" {games:>8}"));
+            line += span(format!(" {:>8}", signed(t.elo)), tone(t.elo));
+            line += span(format!(" {:>7}", signed(t.llr)), tone(t.llr));
+        }
+        lines.push(line);
     }
     lines
+}
+
+impl Summary {
+    fn progress(&self) -> String {
+        self.games.zip(self.max_games).map_or_else(
+            || "—".into(),
+            |(games, target)| format!("{:.1}%", percent(games, target)),
+        )
+    }
+
+    fn generation_json(&self, history: &History) -> Result<serde_json::Value> {
+        let mut row = serde_json::to_value(self)?;
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("elo");
+        fields.remove("llr");
+        generation_progress(
+            &mut row,
+            history,
+            self.max_games.context("Missing DataGen game target")?,
+            self.state,
+        );
+        Ok(row)
+    }
 }
 
 fn revision_lines(t: &Test) -> Vec<Line<'static>> {
@@ -355,6 +485,22 @@ fn revision_lines(t: &Test) -> Vec<Line<'static>> {
             rev.bench
         ))));
     }
+    if t.is_datagen() {
+        let g = &t.datagen;
+        let reverses = match g.play_reverses {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "—",
+        };
+        lines.push(Line::from(plain(&format!(
+            "Book   {}   Reverses  {reverses}   PGNs  {}",
+            g.book_name.as_deref().unwrap_or("—"),
+            g.upload_pgns.as_deref().unwrap_or("—"),
+        ))));
+        if let Some(args) = g.genfens_args.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(Line::from(plain(&format!("Genfens   {args}"))));
+        }
+    }
     lines
 }
 
@@ -378,7 +524,7 @@ fn detail(name: &str, t: &Test) -> Vec<Line<'static>> {
     } else {
         t.games.to_string()
     };
-    let target = if t.test_mode == "GAMES" {
+    let target = if t.test_mode != "SPRT" {
         format!(" / {}", t.max_games)
     } else {
         String::new()
@@ -390,10 +536,12 @@ fn detail(name: &str, t: &Test) -> Vec<Line<'static>> {
             "       {w} wins   {l} losses   {d} draws"
         )));
     }
-    lines.push(Line::from(vec![
-        Span::raw("Elo    "),
-        span(signed(t.elo()), tone(t.elo())),
-    ]));
+    if !t.is_datagen() {
+        lines.push(Line::from(vec![
+            Span::raw("Elo    "),
+            span(signed(t.elo()), tone(t.elo())),
+        ]));
+    }
     if t.test_mode == "SPRT" {
         let llr = (!pending).then_some(t.currentllr);
         lines.push(Line::from(vec![
@@ -415,7 +563,12 @@ fn detail(name: &str, t: &Test) -> Vec<Line<'static>> {
             ]));
         }
     } else if !pending && t.max_games > 0 {
-        let fraction = t.games as f64 / t.max_games as f64;
+        let games = if t.is_datagen() {
+            t.games.min(t.max_games)
+        } else {
+            t.games
+        };
+        let fraction = games as f64 / t.max_games as f64;
         let filled = (fraction.min(1.0) * 32.0).round() as usize;
         lines.push(Line::from(vec![
             span(format!("       {}", "━".repeat(filled)), ui::BLUE),
@@ -450,11 +603,15 @@ fn write_json(data: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn read_test(api: &mut Api, id: u64, owner: Option<&str>) -> Result<Test> {
-    let test: Test = api.workload(id)?;
+fn read_test(api: &mut Api, kind: Kind, id: u64, owner: Option<&str>) -> Result<Test> {
+    let test: Test = api.workload(kind, id)?;
+    ensure!(
+        !test.is_datagen() || test.max_games > 0,
+        "Invalid DataGen game target"
+    );
     ensure!(
         owner.is_none_or(|u| u == test.author),
-        "Test #{id} does not match --mine"
+        "Workload #{id} does not match --mine"
     );
     Ok(test)
 }
@@ -464,6 +621,7 @@ pub fn run(
     name: &str,
     profile: &Profile,
     mode: Mode,
+    kind: Kind,
     options: Status,
     refresh: NonZeroU32,
 ) -> Result<()> {
@@ -473,17 +631,16 @@ pub fn run(
             mode.interactive,
             "Watching without an interactive terminal requires --json"
         );
-        return watch::run(api, name, &profile.username, mode, options, delay);
+        return watch::run(api, name, &profile.username, mode, kind, options, delay);
     }
     let owner = options.mine.then_some(profile.username.as_str());
+    let mut history = History::default();
+    let mut histories = HashMap::new();
     loop {
         let finished = if let Some(id) = options.id {
-            let test = read_test(&mut api, id.get(), owner)?;
+            let test = read_test(&mut api, kind, id.get(), owner)?;
             if options.json {
-                let mut value = serde_json::to_value(&test)?;
-                value["state"] = test.state().into();
-                value["elo"] = test.elo().into();
-                write_json(&value)?;
+                write_json(&test.json(&mut history)?)?;
             } else if mode.interactive {
                 view::print_test(name, &test, mode.color);
             } else {
@@ -491,13 +648,20 @@ pub fn run(
             }
             test.finished || test.deleted
         } else {
-            let tests = summaries(&api.index()?, owner)?;
-            if options.json {
+            let tests = summaries(&api.index()?, kind, owner)?;
+            if options.json && kind == Kind::DataGen {
+                history::observe_rows(&mut histories, &tests, Instant::now());
+                let rows = tests
+                    .iter()
+                    .map(|t| t.generation_json(&histories[&t.id]))
+                    .collect::<Result<Vec<_>>>()?;
+                write_json(&rows)?;
+            } else if options.json {
                 write_json(&tests)?;
             } else if mode.interactive {
-                view::print_table(name, &tests, mode.color);
+                view::print_table(name, kind, &tests, mode.color);
             } else {
-                print_lines(table(name, &tests), mode.color);
+                print_lines(table(name, kind, &tests), mode.color);
             }
             false
         };
@@ -508,12 +672,12 @@ pub fn run(
     }
 }
 
-pub fn stop(api: &mut Api, name: &str, mode: Mode, id: u64) -> Result<()> {
+pub fn stop(api: &mut Api, name: &str, mode: Mode, kind: Kind, id: u64) -> Result<()> {
     mode.authorize_write()?;
-    let test: Test = api.workload(id)?;
+    let test = read_test(api, kind, id, None)?;
     ensure!(
         !test.deleted && !test.finished,
-        "Test #{id} is already finished or deleted"
+        "Workload #{id} is already finished or deleted"
     );
     if mode.interactive
         && !ui::confirm(&format!(
@@ -525,7 +689,7 @@ pub fn stop(api: &mut Api, name: &str, mode: Mode, id: u64) -> Result<()> {
         return Ok(());
     }
     api.require_login()?;
-    api.stop(id)?;
-    println!("Stopped test #{id}. Results preserved.");
+    api.stop(kind, id)?;
+    println!("Stopped {} #{id}. Results preserved.", kind.noun());
     Ok(())
 }

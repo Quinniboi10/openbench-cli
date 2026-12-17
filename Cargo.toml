@@ -2,7 +2,7 @@
 name = "openbench-cli"
 version = "0.1.0"
 edition = "2024"
-description = "Submit and monitor chess engine tests on OpenBench"
+description = "Test chess engines and generate self-play games on OpenBench"
 default-run = "openbench"
 include = ["src/**", "tests/**", "README.md", "DESIGN.md", "Cargo.lock"]
 

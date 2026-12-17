@@ -26,6 +26,10 @@ pub struct State {
     pub polls: usize,
     pub fail_poll: Option<usize>,
     pub workers_redirect: bool,
+    pub datagen_presets: Option<serde_json::Value>,
+    pub finish_datagen: Option<usize>,
+    pub archive: Option<Vec<u8>>,
+    pub archive_error: Option<&'static str>,
 }
 
 // Include the short on-page username, the canonical profile URL, an unsupported
@@ -34,13 +38,17 @@ const INDEX: &str = r#"<table class="test-list stripes hoverable">
 <tr class="table-header"><th colspan="6">Pending</th></tr>
 <tr class="test-row"><td><a href="/user/chessplayer">Chessp</a><div class="owner-engine">Prelude</div></td>
 <td><a href="/test/2/">pending</a></td><td class="statblock">LLR: 0.00 (0, 0)<br>Games: 0 W: 0 L: 0 D: 0</td></tr>
+<tr class="test-row"><td><a href="/user/other">Other</a><div class="owner-engine">Chaos</div></td>
+<td><a href="/datagen/6/">waiting</a></td><td class="statblock">Generated 0/100000 Games<br>Elo: 0.00<br>Games: 0 W: 0 L: 0 D: 0</td></tr>
 <tr class="table-header"><th>Active 2 workers</th></tr>
 <tr class="table-small-header"><th>Priority 0</th></tr>
 <tr class="test-row"><td><a href="/tune/3/">Tune</a></td></tr>
-<tr class="test-row"><td><a href="/datagen/4/">DataGen</a></td></tr>
+<tr class="test-row"><td><a href="/user/chessplayer">Chessp</a><div class="owner-engine">Prelude</div></td>
+<td><a href="/datagen/4/">patch</a></td><td class="statblock">Generated 12/20 Games<br>Elo: -1.20 +- 5.60 (95%) [N=20]<br>Ptnml(0-2): 1, 1, 3, 1, 0</td></tr>
 <tr class="test-row"><td><a href="/user/other">Other</a><div class="owner-engine">Chaos</div></td>
 <td><a href="/test/1/">lmr</a></td><td class="statblock">LLR: -0.12 (-2.94, 2.94)<br>Games: 12 W: 2 L: 4 D: 6</td></tr>
 <tr class="table-header"><th>Finished</th></tr>
+<tr class="test-row"><td><a href="/datagen/7/">done</a></td></tr>
 <tr class="test-row"><td><a href="/test/5/">Finished</a></td></tr></table>"#;
 
 fn serve(mut req: Request, state: &mut State, secret: &str) {
@@ -119,6 +127,7 @@ fn serve(mut req: Request, state: &mut State, secret: &str) {
         }
         ("GET", "/api/config/Prelude/") => json!({
             "source":"https://github.com/example/Prelude","nps":1500000,
+            "datagen_presets":state.datagen_presets.as_ref().unwrap_or(&json!({"default":{}})),
             "test_presets":{
                 "default":{"book_name":"book.epd","test_bounds":"[0.00, 5.00]"},
                 "STC":{"both_time_control":"8.0+0.08","priority":1},
@@ -139,11 +148,13 @@ fn serve(mut req: Request, state: &mut State, secret: &str) {
             state.polls += 1;
             let mode = match id {
                 3 => "SPSA",
-                4 => "DATAGEN",
+                4 | 6 | 7 => "DATAGEN",
                 5 => "GAMES",
                 _ => "SPRT",
             };
-            let done = state.stopped || (id == 5 && state.polls >= 2);
+            let completed =
+                id == 7 || (id == 4 && state.finish_datagen.is_some_and(|n| state.polls >= n));
+            let done = state.stopped || completed || (id == 5 && state.polls >= 2);
             if state.fail_poll == Some(state.polls) {
                 status = 503;
                 String::new()
@@ -153,19 +164,41 @@ fn serve(mut req: Request, state: &mut State, secret: &str) {
                 "[]".into()
             } else {
                 json!({"info":{
-                "id":id,"author":"chessplayer","test_mode":mode,"dev_engine":"Prelude","base_engine":"Prelude",
+                "id":id,"author":if id==6 {"other"} else {"chessplayer"},"test_mode":mode,"dev_engine":"Prelude","base_engine":"Prelude",
                 "dev":{"name":"patch","sha":"abcdef1234567890","bench":1234567},
                 "base":{"name":"main","sha":"ffeeddccbbaa","bench":7654321},
                 "dev_options":"Threads=1 Hash=16","base_options":"Threads=1 Hash=16",
                 "dev_time_control":"8+0.08","base_time_control":"8+0.08","info":"Search change",
-                "approved":id!=2,"finished":done,"deleted":false,"passed":false,"failed":false,
-                "games":12,"tri":[4,6,2],"use_tri":false,"penta":[1,1,3,1,0],
-                "max_games":20,"elolower":0.0,"eloupper":2.0,
+                "approved":id!=2 && id!=6,"finished":done,"deleted":false,"passed":completed,"failed":false,
+                "games":if completed {22} else if id == 6 {0} else {12},
+                "tri":[4,6,2],"use_tri":false,"penta":[1,1,3,1,0],
+                "max_games":if id==6 {100000} else {20},"elolower":0.0,"eloupper":2.0,
+                "book_name":"NONE","play_reverses":true,"upload_pgns":"COMPACT","genfens_args":"depth 6",
                 "lowerllr":-2.94,"upperllr":2.94,"currentllr":-0.12
             }}).to_string()
             }
         }
-        ("POST", "/test/new/" | "/test/1/STOP/") => {
+        ("GET", "/api/pgns/7/" | "/api/pgns/4/") => {
+            if let Some(bytes) = state.archive.as_ref() {
+                let response = Response::from_data(bytes.clone())
+                    .with_header(
+                        Header::from_bytes("Content-Type", "application/octet-stream").unwrap(),
+                    )
+                    .with_header(
+                        Header::from_bytes(
+                            "Content-Disposition",
+                            "attachment; filename=ignored.tar",
+                        )
+                        .unwrap(),
+                    );
+                req.respond(response).unwrap();
+                return;
+            }
+            headers.push(("Content-Type", "application/json; charset=utf-8"));
+            json!({"error": state.archive_error.unwrap_or("Unable to find PGN for Workload")})
+                .to_string()
+        }
+        ("POST", "/test/new/" | "/test/1/STOP/" | "/datagen/new/" | "/datagen/4/STOP/") => {
             let csrf = req
                 .headers()
                 .iter()
@@ -175,7 +208,7 @@ fn serve(mut req: Request, state: &mut State, secret: &str) {
             } else {
                 assert!(!form.contains_key("password"));
                 assert!(!form.values().any(|v| v.contains(secret)));
-                if path == "/test/new/" {
+                if path.ends_with("/new/") {
                     state.forms.push(form);
                 } else if !state.reject_stop {
                     state.stopped = true;
@@ -388,7 +421,7 @@ impl Lab {
             .unwrap()
             .requests
             .iter()
-            .filter(|s| s.contains("/test/") || s.contains("/scripts/"))
+            .filter(|s| s.contains("/test/") || s.contains("/datagen/") || s.contains("/scripts/"))
             .cloned()
             .collect()
     }

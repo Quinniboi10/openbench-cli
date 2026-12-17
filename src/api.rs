@@ -1,6 +1,6 @@
 //! OpenBench has both JSON reads and Django forms. Redirects carry the result of a
 //! form submission. Never let the HTTP library follow or replay a write.
-use crate::config::Profile;
+use crate::{cli::Kind, config::Profile};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     Url,
@@ -25,7 +25,7 @@ pub struct Catalog {
 pub struct Engine {
     pub source: String,
     pub nps: u64,
-    pub test_presets: BTreeMap<String, BTreeMap<String, Value>>,
+    pub presets: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -274,8 +274,17 @@ impl Api {
         Ok(())
     }
 
-    // Only call this with upstream's read-only config, networks and workload
-    // URLs. Protected API reads accept credentials in POST without a session.
+    // Protected read-only API endpoints accept credentials in POST without a session.
+    fn authenticated_read(&mut self, url: Url) -> Result<Response> {
+        if self.read_password.is_none() {
+            self.read_password = Some(self.password()?);
+        }
+        send(self.client.post(url).form(&[
+            ("username", self.profile.username.as_str()),
+            ("password", self.read_password.as_deref().unwrap()),
+        ]))
+    }
+
     fn read(&mut self, url: Url) -> Result<Value> {
         let mut value = None;
         if self.logged_in || (!self.profile.requires_login && self.read_password.is_none()) {
@@ -287,16 +296,7 @@ impl Api {
         let v = match value {
             Some(data) if !auth_error(&data) => data,
             _ if self.logged_in => bail!("OpenBench session expired or account disabled"),
-            _ => {
-                if self.read_password.is_none() {
-                    self.read_password = Some(self.password()?);
-                }
-                let request = self.client.post(url).form(&[
-                    ("username", self.profile.username.as_str()),
-                    ("password", self.read_password.as_deref().unwrap()),
-                ]);
-                json(send(request)?)?
-            }
+            _ => json(self.authenticated_read(url)?)?,
         };
         if let Some(e) = v.get("error") {
             if auth_error(&v) {
@@ -316,11 +316,22 @@ impl Api {
         decode(self.read(self.url("api/config/"))?, "configuration")
     }
 
-    pub fn engine(&mut self, name: &str) -> Result<Engine> {
-        decode(
-            self.read(self.engine_url("api/config/", name)?)?,
-            "engine configuration",
-        )
+    pub fn engine(&mut self, name: &str, kind: Kind) -> Result<Engine> {
+        let mut data = self.read(self.engine_url("api/config/", name)?)?;
+        let config = data
+            .as_object_mut()
+            .context("Invalid OpenBench engine configuration")?;
+        // Decode only the requested set. Some servers have no DataGen presets.
+        let presets = match kind {
+            Kind::Test => config
+                .remove("test_presets")
+                .context("Missing test presets")?,
+            Kind::DataGen => config
+                .remove("datagen_presets")
+                .unwrap_or_else(|| Value::Object(Default::default())),
+        };
+        config.insert("presets".into(), presets);
+        decode(data, "engine configuration")
     }
 
     pub fn networks(&mut self, name: &str) -> Result<Networks> {
@@ -330,7 +341,7 @@ impl Api {
         )
     }
 
-    pub fn workload<T: DeserializeOwned>(&mut self, id: u64) -> Result<T> {
+    pub fn workload<T: DeserializeOwned>(&mut self, kind: Kind, id: u64) -> Result<T> {
         let mut value = self.read(self.url(&format!("api/workload/{id}/info/")))?;
         let info = value
             .get_mut("info")
@@ -340,13 +351,59 @@ impl Api {
             info["id"].as_u64() == Some(id),
             "Missing or mismatched workload ID for #{id}"
         );
-        match info["test_mode"].as_str() {
-            Some("SPRT" | "GAMES") => decode(info, "test"),
-            Some("SPSA" | "TUNE") => bail!("Workload #{id} is a Tune. Only tests are supported"),
-            Some("DATAGEN") => bail!("Workload #{id} is a DataGen. Only tests are supported"),
+        let actual = match info["test_mode"].as_str() {
+            Some("SPRT" | "GAMES") => Kind::Test,
+            Some("DATAGEN") => Kind::DataGen,
+            Some("SPSA" | "TUNE") => bail!("Workload #{id} is a Tune. Tunes are unsupported"),
             Some(_) => bail!("Unsupported workload type for #{id}"),
             None => bail!("Missing test_mode for workload #{id}"),
+        };
+        ensure!(
+            kind == actual,
+            "Workload #{id} is a {}. Expected a {}",
+            actual.noun(),
+            kind.noun()
+        );
+        decode(info, kind.noun())
+    }
+
+    // The preceding workload read has already established whether authentication
+    // is required. A successful download can be many GiB. Only buffer JSON errors.
+    pub fn pgns(&mut self, id: u64) -> Result<Response> {
+        let url = self.url(&format!("api/pgns/{id}/"));
+        let response = if self.read_password.is_some() {
+            self.authenticated_read(url)?
+        } else {
+            send(self.client.get(url))?
+        };
+        ensure!(
+            response.status() == reqwest::StatusCode::OK,
+            HttpStatus(response.status())
+        );
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if mime.eq_ignore_ascii_case("application/json") {
+            let data = json(response)?;
+            let error = data["error"].as_str().unwrap_or_default().to_lowercase();
+            if auth_error(&data) {
+                bail!("OpenBench authentication required for PGN download");
+            } else if error.contains("processing") || error.contains("still on") {
+                bail!("PGN archive for DataGen #{id} is still being prepared. Try again shortly");
+            } else if error.contains("unable to find") {
+                bail!("No PGN archive available for DataGen #{id}");
+            } else if error.contains("active") {
+                bail!("DataGen #{id} is still active");
+            }
+            bail!("OpenBench rejected the PGN download for DataGen #{id}");
         }
+        Ok(response)
     }
 
     fn page(&mut self, path: &str, timeout: Duration) -> Result<Response> {
@@ -403,11 +460,13 @@ impl Api {
         send(request).context("Write outcome unknown. Check status before retrying")
     }
 
-    pub fn create(&self, fields: &Fields) -> Result<()> {
-        let response = self.post_form("test/new/", fields)?;
-        if self.redirects_to(&response, "test/new/") {
+    pub fn create(&self, kind: Kind, fields: &Fields) -> Result<()> {
+        let path = format!("{}/new/", kind.path());
+        let response = self.post_form(&path, fields)?;
+        if self.redirects_to(&response, &path) {
             bail!(
-                "OpenBench rejected the test. Check the branches, bench counts and preset settings"
+                "OpenBench rejected the {}. Check the branches, bench counts and preset settings",
+                kind.noun()
             );
         }
         if self.redirects_to(&response, "login/") {
@@ -421,8 +480,8 @@ impl Api {
         Ok(())
     }
 
-    pub fn stop(&mut self, id: u64) -> Result<()> {
-        let response = self.post_form(&format!("test/{id}/STOP/"), &Fields::new())?;
+    pub fn stop(&mut self, kind: Kind, id: u64) -> Result<()> {
+        let response = self.post_form(&format!("{}/{id}/STOP/", kind.path()), &Fields::new())?;
         ensure!(
             self.redirects_to(&response, "index/"),
             "Unexpected stop response (HTTP {}). Check status before retrying",
@@ -434,7 +493,8 @@ impl Api {
             .context("Could not confirm stop. Check status before retrying")?;
         ensure!(
             page.select(&selector(".error-message")).next().is_none(),
-            "Stop rejected. Only the author or an approver can stop a test"
+            "Stop rejected. Only the author or an approver can stop a {}",
+            kind.noun()
         );
         ensure!(
             page.select(&selector(".status-message")).any(|el| el

@@ -8,6 +8,7 @@ fn watch(now: Instant) -> Watch<'static> {
     Watch::new(
         "MattBench",
         "quinn",
+        Kind::Test,
         &Status {
             id: None,
             mine: false,
@@ -60,6 +61,7 @@ fn row(id: u64) -> Summary {
         state: if running { "Running" } else { "Pending" },
         test_mode: "SPRT".into(),
         games: running.then_some(t.games),
+        max_games: None,
         elo: if running { t.elo() } else { None },
         llr: running.then_some(t.currentllr),
         tri: running.then_some(t.tri),
@@ -153,7 +155,7 @@ fn dashboard_and_inspection_adapt_to_the_terminal() {
     w.previews.insert(1842, Some(Preview::from(&sample())));
     let html =
         include_str!("../../../tests/fixtures/workers.html").replace("/test/1/", "/test/1842/");
-    let workers = Workers::parse(&scraper::Html::parse_document(&html)).unwrap();
+    let workers = Workers::parse(&scraper::Html::parse_document(&html), Kind::Test).unwrap();
     w.receive(Request::Workers, Ok(Snapshot::Workers(workers)), now, DELAY)
         .unwrap();
     let dashboard = render(&mut w, 80, 24);
@@ -224,6 +226,68 @@ fn dashboard_and_inspection_adapt_to_the_terminal() {
     assert!(w.test.is_none());
     assert_eq!(w.selected(), Some(1842));
     assert_eq!(w.request(now), Some(Request::List));
+}
+
+#[test]
+fn datagen_tracks_progress_and_speed_without_index_wdl() {
+    let start = Instant::now();
+    let mut w = watch(start);
+    w.kind = Kind::DataGen;
+    let target = 10_000_000;
+    for i in 0..2 {
+        let mut t = row(1842);
+        t.test_mode = "DATAGEN".into();
+        t.games = Some(4_289_324 + i * 100);
+        t.max_games = Some(target);
+        t.elo = None;
+        t.llr = None;
+        t.tri = None;
+        w.update(Snapshot::List(vec![t]), start + DELAY * i as u32, DELAY);
+    }
+    let now = start + DELAY * 2;
+    let reading = w.rows[0].generation_json(&w.histories[&1842]).unwrap();
+    assert_eq!(reading["eta_seconds"], 285529);
+    assert_eq!(reading["games_per_hour"], 72000.);
+    let list = render(&mut w, 108, 30);
+    for expected in [
+        "4,289,424",
+        "10,000,000",
+        "42.9%",
+        "72,000 games/hour",
+        "ETA ~3d 07h",
+    ] {
+        assert!(list.contains(expected), "{expected} missing from {list}");
+    }
+    w.key(KeyCode::Enter.into(), now);
+    let mut t = sample();
+    t.test_mode = "DATAGEN".into();
+    t.max_games = target;
+    t.games = 4_289_524;
+    w.update(Snapshot::Test(Box::new(t)), now, DELAY);
+    for graph in ["Games per hour", "Generated games", "Games per hour"] {
+        for (width, height) in [(30, 6), (42, 10), (56, 12), (80, 24), (108, 30)] {
+            let screen = render(&mut w, width, height);
+            assert!(screen.contains("q Quit"), "{screen}");
+            assert!(
+                !screen.contains("LLR") && !screen.contains("Elo"),
+                "{screen}"
+            );
+            if width >= 80 {
+                for expected in [
+                    graph,
+                    "4,289,524 / 10,000,000 games",
+                    "72,000 games/hour",
+                    "ETA ~3d 07h",
+                ] {
+                    assert!(
+                        screen.contains(expected),
+                        "{expected} missing from {screen}"
+                    );
+                }
+            }
+        }
+        w.key(KeyCode::Char('g').into(), now);
+    }
 }
 
 #[test]

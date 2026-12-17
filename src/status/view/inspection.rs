@@ -94,7 +94,7 @@ pub(in crate::status) fn print_test(name: &str, t: &Test, color: bool) {
         .map_or(80, |s| s.0 as usize)
         .clamp(30, 96);
     let symbol = match t.state() {
-        "Passed" => "✓",
+        "Passed" | "Completed" => "✓",
         "Failed" => "✗",
         "Running" => "●",
         _ => "◇",
@@ -116,6 +116,15 @@ pub(in crate::status) fn print_test(name: &str, t: &Test, color: bool) {
     ];
     if t.state() == "Pending" {
         lines.push(Line::from("Awaiting approval".fg(ui::YELLOW)));
+        if t.is_datagen() {
+            lines.push(Line::from(format!("Target  {} games", count(t.max_games))));
+        }
+    } else if t.is_datagen() {
+        lines.push(Line::from(
+            format!("{} / {} games", count(t.games), count(t.max_games)).fg(ui::BLUE),
+        ));
+        lines.push(progress(width, t.games, t.max_games));
+        lines.push(outcomes(t.tri, width));
     } else {
         let target = if t.test_mode == "GAMES" {
             format!(" / {}", count(t.max_games))
@@ -155,7 +164,15 @@ pub(super) fn details(
     offset: &mut (u16, u16),
     capacity: Option<Capacity>,
 ) {
-    let area = panel(frame, area, title("Test details"));
+    let area = panel(
+        frame,
+        area,
+        title(if t.is_datagen() {
+            "DataGen details"
+        } else {
+            "Test details"
+        }),
+    );
     let mut lines = vec![
         Line::from(span(
             format!("{}  ·  {}  ·  by {}", t.dev_engine, t.test_mode, t.author),
@@ -181,9 +198,17 @@ pub(super) fn details(
     }
     if t.state() != "Pending" {
         lines.push(Line::default());
-        lines.push(score(t) + format!("    {} games", count(t.games)).fg(ui::BLUE));
+        if t.is_datagen() {
+            lines.push(Line::from(
+                format!("Generated  {} games", count(t.games)).fg(ui::BLUE),
+            ));
+        } else {
+            lines.push(score(t) + format!("    {} games", count(t.games)).fg(ui::BLUE));
+        }
         lines.push(outcomes(t.tri, 64));
-        lines.push(Line::from(format!("Pentanomial   {:?}", t.penta)));
+        if !t.is_datagen() || !t.use_tri {
+            lines.push(Line::from(format!("Pentanomial   {:?}", t.penta)));
+        }
         if t.state() == "Running" {
             lines.push(capacity_line(capacity, area.width as usize));
         }
@@ -307,11 +332,41 @@ pub(super) fn overview(
             area.width,
             area.height.saturating_sub(y + 1),
         );
-        frame.render_widget(Paragraph::new(revision_lines(t)), area);
+        let mut lines = revision_lines(t);
+        if t.is_datagen() {
+            lines.insert(
+                0,
+                Line::from(format!("Target  {} games", count(t.max_games))),
+            );
+        }
+        frame.render_widget(Paragraph::new(lines), area);
         return;
     }
 
-    if area.height >= 15 && width >= 64 {
+    if t.is_datagen() {
+        let left = Line::from(format!("{} / {} games", count(t.games), count(t.max_games)).bold());
+        let remaining = t.max_games.saturating_sub(t.games);
+        let right = if t.state() == "Running" {
+            Line::from(eta(h, remaining).fg(MUTED))
+        } else {
+            Line::from(format!("{} remaining", count(remaining)).fg(MUTED))
+        };
+        frame.render_widget(columns(left, right, width), row(area, y));
+        y += 1;
+        frame.render_widget(progress(width, t.games, t.max_games), row(area, y));
+        y += 1;
+        if t.state() == "Running" {
+            let mut rate = format!("{} games/hour", hourly(h)).fg(ui::BLUE);
+            if flash && h.added().is_some_and(|n| n > 0) {
+                rate = rate.bold().underlined();
+            }
+            frame.render_widget(
+                columns(Line::from(rate), Line::from(activity(h).fg(MUTED)), width),
+                row(area, y),
+            );
+            y += 1;
+        }
+    } else if area.height >= 15 && width >= 64 {
         performance(
             frame,
             Rect::new(area.x, area.y + y, area.width, 4),
@@ -340,7 +395,7 @@ pub(super) fn overview(
             y += 1;
         }
     }
-    if t.state() == "Running" && area.height >= 10 {
+    if t.state() == "Running" && (area.height >= 10 || t.is_datagen()) {
         frame.render_widget(capacity_line(capacity, width), row(area, y));
         y += 1;
     }
@@ -350,7 +405,7 @@ pub(super) fn overview(
             row(area, y),
         );
         y += 1;
-    } else {
+    } else if !t.is_datagen() {
         frame.render_widget(progress(width, t.games, t.max_games), row(area, y));
         y += 1;
         let remaining = t.max_games.saturating_sub(t.games);

@@ -1,15 +1,15 @@
 //! Read-only terminal watch. At most one request is in flight. The UI thread
 //! owns the terminal and the worker owns the authenticated HTTP client.
 use super::{
-    Api, Mode, Status, Summary, Test,
-    history::History,
+    Api, Kind, Mode, Status, Summary, Test,
+    history::{History, observe_rows},
     read_test, summaries, ui, view,
     workers::{Capacity, Workers},
 };
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::mpsc::{self, TryRecvError},
     thread,
     time::{Duration, Instant},
@@ -21,19 +21,27 @@ pub(super) enum Graph {
     Elo,
     Rate,
     Results,
+    Hourly,
+    Generated,
 }
 
 impl Graph {
-    fn first(sprt: bool) -> Self {
-        if sprt { Self::Llr } else { Self::Elo }
+    pub(super) fn first(mode: &str) -> Self {
+        match mode {
+            "SPRT" => Self::Llr,
+            "DATAGEN" => Self::Hourly,
+            _ => Self::Elo,
+        }
     }
 
-    fn next(self, sprt: bool) -> Self {
+    fn next(self, mode: &str) -> Self {
         match self {
             Self::Llr => Self::Elo,
             Self::Elo => Self::Rate,
             Self::Rate => Self::Results,
-            Self::Results => Self::first(sprt),
+            Self::Results => Self::first(mode),
+            Self::Hourly => Self::Generated,
+            Self::Generated => Self::Hourly,
         }
     }
 }
@@ -53,12 +61,12 @@ enum Snapshot {
 }
 
 impl Request {
-    fn fetch(self, api: &mut Api, owner: Option<&str>) -> Result<Snapshot> {
+    fn fetch(self, api: &mut Api, kind: Kind, owner: Option<&str>) -> Result<Snapshot> {
         match self {
-            Self::List => Ok(Snapshot::List(summaries(&api.index()?, None)?)),
-            Self::Workers => Ok(Snapshot::Workers(Workers::parse(&api.workers()?)?)),
+            Self::List => Ok(Snapshot::List(summaries(&api.index()?, kind, None)?)),
+            Self::Workers => Ok(Snapshot::Workers(Workers::parse(&api.workers()?, kind)?)),
             Self::Inspect(id) | Self::Preview(id) => {
-                Ok(Snapshot::Test(Box::new(read_test(api, id, owner)?)))
+                Ok(Snapshot::Test(Box::new(read_test(api, kind, id, owner)?)))
             }
         }
     }
@@ -87,6 +95,7 @@ impl From<&Test> for Preview {
 
 pub(super) struct Watch<'a> {
     pub name: &'a str,
+    pub kind: Kind,
     username: &'a str,
     pub mine: bool,
     pub direct: bool,
@@ -110,12 +119,13 @@ pub(super) struct Watch<'a> {
 }
 
 impl<'a> Watch<'a> {
-    fn new(name: &'a str, username: &'a str, options: &Status, now: Instant) -> Self {
+    fn new(name: &'a str, username: &'a str, kind: Kind, options: &Status, now: Instant) -> Self {
         let target = options
             .id
             .map_or(Request::List, |id| Request::Inspect(id.get()));
         Self {
             name,
+            kind,
             username,
             mine: options.mine,
             direct: options.id.is_some(),
@@ -180,15 +190,8 @@ impl<'a> Watch<'a> {
                 self.last_list = now;
                 let selected = self.selected();
                 rows.sort_by_key(|row| row.state == "Pending");
-                let ids: HashSet<_> = rows.iter().map(|t| t.id).collect();
-                self.histories.retain(|id, _| ids.contains(id));
+                let ids = observe_rows(&mut self.histories, &rows, now);
                 self.previews.retain(|id, _| ids.contains(id));
-                for row in &rows {
-                    self.histories
-                        .entry(row.id)
-                        .or_default()
-                        .observe_row(row, now);
-                }
                 self.rows = rows;
                 self.reselect(selected);
                 if self.selected() != selected {
@@ -198,7 +201,7 @@ impl<'a> Watch<'a> {
             Snapshot::Test(test) => {
                 self.workers_due = test.state() == "Running";
                 if self.test.is_none() {
-                    self.graph = Graph::first(test.test_mode == "SPRT");
+                    self.graph = Graph::first(&test.test_mode);
                     self.offset = (0, 0);
                     self.details = false;
                 }
@@ -283,7 +286,7 @@ impl<'a> Watch<'a> {
                 Err(err) if !self.direct && self.test.is_none() && request != Request::List => {
                     self.target = Request::List;
                     self.next = now + delay;
-                    self.error = Some(format!("Cannot inspect test · {err}"));
+                    self.error = Some(format!("Cannot inspect {} · {err}", self.kind.noun()));
                 }
                 Err(err) if crate::api::temporary_read_failure(&err) => {
                     self.next = now + delay;
@@ -316,7 +319,7 @@ impl<'a> Watch<'a> {
                 let test = self.test.as_ref().unwrap();
                 match code {
                     KeyCode::Char('g') if test.state() != "Pending" => {
-                        self.graph = self.graph.next(test.test_mode == "SPRT");
+                        self.graph = self.graph.next(&test.test_mode);
                         self.details = false;
                     }
                     KeyCode::Char('d') => {
@@ -371,14 +374,15 @@ pub(super) fn run(
     name: &str,
     username: &str,
     mode: Mode,
+    kind: Kind,
     options: Status,
     delay: Duration,
 ) -> Result<()> {
-    let mut watch = Watch::new(name, username, &options, Instant::now());
+    let mut watch = Watch::new(name, username, kind, &options, Instant::now());
     // Resolve credentials and fail invalid requests before entering raw mode.
     let first = watch
         .target
-        .fetch(&mut api, options.mine.then_some(username))?;
+        .fetch(&mut api, kind, options.mine.then_some(username))?;
     watch.update(first, Instant::now(), delay);
     if let Some(test) = watch.test.as_ref().filter(|_| watch.finished()) {
         view::print_test(name, test, mode.color);
@@ -391,7 +395,7 @@ pub(super) fn run(
     let owner = (options.mine && watch.direct).then(|| username.to_owned());
     thread::spawn(move || {
         for request in work {
-            let result = request.fetch(&mut api, owner.as_deref());
+            let result = request.fetch(&mut api, kind, owner.as_deref());
             if replies.send((request, result)).is_err() {
                 break;
             }

@@ -15,6 +15,7 @@ use std::{
 pub struct Config {
     pub default_server: Option<String>,
     pub default_preset: Option<String>,
+    pub default_datagen_preset: Option<String>,
     pub headless: bool,
     pub git: Git,
     pub display: Display,
@@ -30,12 +31,14 @@ pub struct Profile {
     #[serde(default)]
     pub requires_login: bool,
     pub default_preset: Option<String>,
+    pub default_datagen_preset: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Engine {
     pub default_preset: Option<String>,
+    pub default_datagen_preset: Option<String>,
     pub base: Option<String>,
 }
 
