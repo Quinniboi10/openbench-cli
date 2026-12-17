@@ -39,6 +39,9 @@ pub enum Command {
     Status(Status),
     /// Stop a test without deleting its results
     Stop { id: std::num::NonZeroU64 },
+    /// Print Absolute Shashin in the terminal
+    #[command(hide = true)]
+    Shashin,
 }
 
 #[derive(Subcommand)]

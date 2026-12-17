@@ -4,6 +4,7 @@ mod config;
 mod create;
 mod git;
 mod server;
+mod shashin;
 mod status;
 mod ui;
 
@@ -59,6 +60,7 @@ fn run() -> Result<()> {
             && env::var_os("NO_COLOR").is_none(),
     };
     match args.command {
+        Command::Shashin => shashin::print(mode.color),
         Command::Server(cmd) => server::run(cmd, &mut cfg, mode),
         Command::Config { .. } => ui::configure(&mut cfg, mode),
         cmd => {

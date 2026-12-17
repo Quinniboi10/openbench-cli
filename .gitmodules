@@ -1,0 +1,3 @@
+[submodule "tools/video-to-ascii"]
+	path = tools/video-to-ascii
+	url = https://github.com/Quinniboi10/video-to-ascii.git

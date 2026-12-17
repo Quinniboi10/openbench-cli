@@ -8,12 +8,22 @@ use rustix::{
 use std::{
     fs::{self, File},
     io::{Read, Write},
+    os::unix::process::CommandExt,
     process::Stdio,
     thread,
     time::{Duration, Instant},
 };
 
 fn terminal(lab: &Lab, args: &[&str], steps: &[(&str, &[u8])]) -> String {
+    let log = capture(lab, args, steps, false);
+    let fullscreen = !args.contains(&"status") || args.contains(&"--watch");
+    assert_eq!(log.contains("\x1b[?1049h"), fullscreen);
+    assert_eq!(log.contains("\x1b[?1049l"), fullscreen);
+    assert!(!log.contains("38;2;"), "NO_COLOR was ignored");
+    log
+}
+
+fn capture(lab: &Lab, args: &[&str], steps: &[(&str, &[u8])], color: bool) -> String {
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let mut master = File::from(pty::openpt(flags).unwrap());
     pty::grantpt(&master).unwrap();
@@ -30,10 +40,19 @@ fn terminal(lab: &Lab, args: &[&str], steps: &[(&str, &[u8])]) -> String {
     )
     .unwrap();
     fcntl_setfl(&master, OFlags::NONBLOCK).unwrap();
-    let mut child = lab
-        .cmd(args)
+    let mut cmd = lab.cmd(args);
+    // Detach from the caller's /dev/tty so crossterm measures the test PTY.
+    // SAFETY: the child only calls the async-signal-safe setsid syscall before exec.
+    unsafe {
+        cmd.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
+    }
+    if color {
+        cmd.env_remove("NO_COLOR");
+    } else {
+        cmd.env("NO_COLOR", "1");
+    }
+    let mut child = cmd
         .env("TERM", "xterm-256color")
-        .env("NO_COLOR", "1")
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave))
@@ -70,12 +89,26 @@ fn terminal(lab: &Lab, args: &[&str], steps: &[(&str, &[u8])]) -> String {
     let log = String::from_utf8_lossy(&log).into_owned();
     assert!(status.success(), "terminal command {args:?} failed");
     assert_eq!(sent, steps.len());
-    let fullscreen = !args.contains(&"status") || args.contains(&"--watch");
-    assert_eq!(log.contains("\x1b[?1049h"), fullscreen);
-    assert_eq!(log.contains("\x1b[?1049l"), fullscreen);
     lab.assert_no_secret(&log);
-    assert!(!log.contains("38;2;"), "NO_COLOR was ignored");
     log
+}
+
+#[test]
+fn shashin_fits_the_terminal_and_leaves_the_prompt_unstyled() {
+    let lab = Lab::new();
+    let art = capture(&lab, &["shashin"], &[], true);
+    assert!(art.contains("\x1b[38;2;") && art.contains(";48;2;"));
+    assert!(!art.contains("\x1b[2J") && !art.contains("\x1b[?"));
+    assert_eq!(art.lines().count(), 29);
+    for row in art.lines() {
+        assert_eq!(row.matches('▀').count(), 74);
+        assert!(row.ends_with("\x1b[0m"));
+    }
+    let plain = capture(&lab, &["shashin"], &[], false);
+    assert!(plain.is_ascii() && !plain.contains('\x1b'));
+    assert_eq!(plain.lines().count(), art.lines().count());
+    assert_eq!(plain, capture(&lab, &["--headless", "shashin"], &[], true));
+    assert!(lab.state.lock().unwrap().requests.is_empty());
 }
 
 #[test]

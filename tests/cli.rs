@@ -5,6 +5,27 @@ use std::fs;
 use support::Lab;
 
 #[test]
+fn shashin_is_hidden_and_prints_plain_art_without_a_server() {
+    let lab = Lab::new();
+    let (help, err) = lab.ok(&["--help"]);
+    assert!(help.contains("status") && !help.contains("shashin"));
+    assert!(err.is_empty());
+
+    let (art, err) = lab.ok(&["shashin"]);
+    assert!(err.is_empty());
+    assert!(art.ends_with('\n') && art.contains('@') && art.contains('.'));
+    assert!(art.lines().count() > 20);
+    assert!(art.lines().all(|line| line.len() == 80
+        && line.bytes().all(|b| b.is_ascii_graphic() || b == b' ')));
+    assert!(lab.state.lock().unwrap().requests.is_empty());
+
+    fs::remove_file(&lab.config).unwrap();
+    assert_eq!(lab.ok(&["--headless", "shashin"]), (art, String::new()));
+    assert!(!lab.config.exists());
+    assert!(lab.error(&["shashin", "unexpected"]).contains("unexpected"));
+}
+
+#[test]
 fn uncommitted_warning_only_for_staged_or_unstaged_changes() {
     let lab = Lab::new();
     lab.checkout();
