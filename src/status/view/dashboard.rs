@@ -1,5 +1,5 @@
 use super::*;
-use crate::status::Summary;
+use crate::status::{Summary, watch::Preview};
 
 fn totals(rows: &[&Summary], width: usize) -> Line<'static> {
     let running = rows.iter().filter(|r| r.state == "Running").count();
@@ -23,18 +23,35 @@ fn field(text: &str, width: usize, right: bool) -> String {
     if right { space + &text } else { text + &space }
 }
 
-struct Table<'a> {
-    width: usize,
-    kind: Kind,
-    watch: Option<&'a Watch<'a>>,
+pub(in crate::status) struct Entry<'a> {
+    pub server: &'a str,
+    pub row: &'a Summary,
+    pub history: &'a History,
+    pub preview: Option<&'a Preview>,
+    pub capacity: Option<Capacity>,
+    pub flash: bool,
+    pub stale: bool,
 }
 
-impl Table<'_> {
-    fn line(&self, data: Option<&Summary>, selected: bool, flash: bool) -> Line<'static> {
+struct Table {
+    width: usize,
+    kind: Kind,
+    live: bool,
+    server_width: usize,
+}
+
+impl Table {
+    fn line(
+        &self,
+        data: Option<&Summary>,
+        selected: bool,
+        entry: Option<&Entry<'_>>,
+    ) -> Line<'static> {
         let width = self.width;
         let mut line = Line::default();
-        let live = self.watch.is_some();
-        let history = self.watch.and_then(|w| w.histories.get(&data?.id));
+        let live = self.live;
+        let history = entry.map(|e| e.history);
+        let flash = entry.is_some_and(|e| e.flash);
         if live {
             line += if selected {
                 "› ".fg(LAVENDER).bold()
@@ -42,6 +59,18 @@ impl Table<'_> {
                 Span::raw("  ")
             };
         }
+        if self.server_width > 0 {
+            let label = entry.map_or("Server", |e| e.server);
+            let tone = if entry.is_some_and(|e| e.stale) {
+                ui::YELLOW
+            } else {
+                ui::BLUE
+            };
+            line += span(field(label, self.server_width - 1, false), tone);
+            line += Span::raw(" ");
+        }
+        let total_width = width;
+        let width = width.saturating_sub(self.server_width);
         let id = if width >= 96 { 8 } else { 6 };
         let engine = if width >= 58 {
             (width / 8).clamp(9, 16) + 2
@@ -67,7 +96,7 @@ impl Table<'_> {
             8
         };
         let room =
-            width.saturating_sub(line.width() + id + 2 + engine + games + metrics + capacity);
+            total_width.saturating_sub(line.width() + id + 2 + engine + games + metrics + capacity);
         let author = if !live && width >= 74 {
             (width / 8).min(16) + 2
         } else if live && width >= 90 && room >= 21 {
@@ -109,7 +138,7 @@ impl Table<'_> {
                 _ => "SPRT".to_owned(),
             };
             line += span(
-                field(&mode, width.saturating_sub(line.width()), true),
+                field(&mode, total_width.saturating_sub(line.width()), true),
                 ui::YELLOW,
             );
         } else {
@@ -165,7 +194,7 @@ impl Table<'_> {
                 }
             }
             if capacity > 0 {
-                let load = self.watch.and_then(|w| w.capacity(data?.id));
+                let load = entry.and_then(|e| e.capacity);
                 let n = (capacity - 8) / 2;
                 let heading = data.is_none();
                 let (workers, threads, speed) = if heading {
@@ -206,7 +235,8 @@ pub(in crate::status) fn print_table(name: &str, kind: Kind, tests: &[Summary], 
     let table = Table {
         width,
         kind,
-        watch: None,
+        live: false,
+        server_width: 0,
     };
     let mut rows: Vec<_> = tests.iter().collect();
     rows.sort_by_key(|r| r.state == "Pending");
@@ -235,35 +265,69 @@ pub(in crate::status) fn print_table(name: &str, kind: Kind, tests: &[Summary], 
             kind.noun()
         )));
     } else {
-        lines.push(table.line(None, false, false));
+        lines.push(table.line(None, false, None));
         let mut pending = false;
         for t in rows {
             if !pending && t.state == "Pending" {
                 lines.push(table.pending());
                 pending = true;
             }
-            lines.push(table.line(Some(t), false, false));
+            lines.push(table.line(Some(t), false, None));
         }
     }
     print_lines(lines, color);
 }
 
 pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, flash: bool) {
-    let rows = w.visible();
+    let entries: Vec<_> = w
+        .visible()
+        .into_iter()
+        .map(|r| Entry {
+            server: "",
+            row: r,
+            history: &w.histories[&r.id],
+            preview: w.previews.get(&r.id).and_then(Option::as_ref),
+            capacity: w.capacity(r.id),
+            flash,
+            stale: false,
+        })
+        .collect();
+    queue(frame, area, &entries, w.kind, w.cursor, w.mine, None);
+}
+
+pub(in crate::status) fn queue(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    entries: &[Entry<'_>],
+    kind: Kind,
+    cursor: usize,
+    mine: bool,
+    window: Option<Window>,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let rows: Vec<_> = entries.iter().map(|e| e.row).collect();
     let width = area.width as usize;
+    let server_width = if entries.first().is_some_and(|e| !e.server.is_empty()) {
+        (width / 7).clamp(7, 17)
+    } else {
+        0
+    };
     let table = Table {
         width,
-        kind: w.kind,
-        watch: Some(w),
+        kind,
+        live: true,
+        server_width,
     };
-    let Some(selected) = rows.get(w.cursor) else {
-        let text = if w.mine {
+    let Some(selected) = rows.get(cursor) else {
+        let text = if mine {
             format!(
                 "No {}s of yours in the queue. Press m to show all.",
-                w.kind.noun()
+                kind.noun()
             )
         } else {
-            format!("No running or pending {}s.", w.kind.noun())
+            format!("No running or pending {}s.", kind.noun())
         };
         frame.render_widget(
             Line::from(text.fg(MUTED)).centered(),
@@ -271,7 +335,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, flash: bool
         );
         return;
     };
-    let position = Line::from(format!("{} / {}", w.cursor + 1, rows.len()).fg(MUTED));
+    let position = Line::from(format!("{} / {}", cursor + 1, rows.len()).fg(MUTED));
     frame.render_widget(columns(totals(&rows, width), position, width), row(area, 0));
     let top = match area.height {
         0..=5 => 1,
@@ -282,7 +346,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, flash: bool
         frame.render_widget(rule(width), row(area, 1));
     }
     if top > 1 {
-        frame.render_widget(table.line(None, false, false), row(area, top - 1));
+        frame.render_widget(table.line(None, false, None), row(area, top - 1));
     }
     let available = (area.height - top) as usize;
     let preview_height = match available {
@@ -293,7 +357,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, flash: bool
     };
     let capacity = available - preview_height;
     let first_pending = rows.partition_point(|t| t.state != "Pending");
-    let active_line = w.cursor + usize::from(w.cursor >= first_pending);
+    let active_line = cursor + usize::from(cursor >= first_pending);
     let total = rows.len() + usize::from(first_pending < rows.len());
     let start = active_line
         .saturating_sub(capacity / 2)
@@ -307,7 +371,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, flash: bool
         } else {
             let pos = i - usize::from(i > first_pending);
             let test = rows[pos];
-            table.line(Some(test), pos == w.cursor, flash)
+            table.line(Some(test), pos == cursor, Some(&entries[pos]))
         };
         frame.render_widget(line, row(area, top + y as u16));
     }
@@ -320,32 +384,33 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, flash: bool
             0
         };
         let rect = Rect::new(area.x, area.bottom() - height - chart, area.width, height);
-        preview(frame, rect, w, selected);
+        let entry = &entries[cursor];
+        preview(frame, rect, entry);
         if chart > 0 {
-            let bounds = w
-                .previews
-                .get(&selected.id)
-                .and_then(Option::as_ref)
-                .map(|p| p.bounds);
+            let bounds = entry.preview.map(|p| p.bounds);
             let graph = Graph::first(&selected.test_mode);
             graph::draw(
                 frame,
                 Rect::new(area.x, rect.bottom(), area.width, chart),
-                &w.histories[&selected.id],
-                graph,
+                entry.history,
+                Chart { graph, window },
                 bounds,
             );
         }
     }
 }
 
-fn preview(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, selected: &Summary) {
-    let h = &w.histories[&selected.id];
-    let meta = w.previews.get(&selected.id).and_then(Option::as_ref);
-    let label = format!(
+fn preview(frame: &mut Frame<'_>, area: Rect, entry: &Entry<'_>) {
+    let selected = entry.row;
+    let h = entry.history;
+    let meta = entry.preview;
+    let mut label = format!(
         "#{}  {}  ·  {}",
         selected.id, selected.engine, selected.test_mode
     );
+    if !entry.server.is_empty() {
+        label = format!("{}  {label}", entry.server);
+    }
     let area = panel(frame, area, title(&label));
     let width = area.width as usize;
     let branch = meta.map_or_else(
@@ -390,7 +455,7 @@ fn preview(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, selected: &Summary)
         );
         if area.height >= 4 {
             frame.render_widget(inspection::progress(width, games, target), row(area, 2));
-            let load = capacity_line(w.capacity(selected.id), width);
+            let load = capacity_line(entry.capacity, width);
             let rate = Line::from(format!("{} games/hour", hourly(h)).fg(ui::BLUE));
             if area.height >= 6 {
                 frame.render_widget(load, row(area, 3));
@@ -420,7 +485,7 @@ fn preview(frame: &mut Frame<'_>, area: Rect, w: &Watch<'_>, selected: &Summary)
         tone(selected.llr),
     );
     let room = width.saturating_sub(stats.width() + 1);
-    let load = w.capacity(selected.id);
+    let load = entry.capacity;
     let resources = capacity_line(load, room);
     // In a split terminal the scores already appear in the table above.
     let summary = if resources.width() <= room {

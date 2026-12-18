@@ -10,11 +10,8 @@ Requires stable Rust, Git, and a C compiler.
 cargo install --locked --git https://github.com/Quinniboi10/openbench-cli.git
 ```
 
-Use your server’s URL and sign in when prompted. `lab` is a nickname.
-
-```sh
-openbench server add lab https://openbench.example.org
-```
+Run **`openbench`**. Add your server and sign in. Use `Tab` to switch
+pages, `Enter` to inspect, `n` to create, `?` for help and `q` to quit.
 
 ## Test a branch
 
@@ -31,4 +28,4 @@ Pick a preset → review settings → **Submit SPRT test**. `Esc` cancels.
 | Watch your DataGens | `openbench datagen status --mine --watch` |
 | Save finished games | `openbench datagen download <ID>` |
 
-[Command reference](DESIGN.md) · [Settings](DESIGN.md#preferences) · [Dashboard keys](DESIGN.md#live-dashboard) · [Scripting](DESIGN.md#scripting)
+[Command reference](DESIGN.md) · [Settings](DESIGN.md#preferences) · [Dashboard keys](DESIGN.md#interactive-manager) · [Scripting](DESIGN.md#scripting)

@@ -23,6 +23,8 @@ pub struct Catalog {
 
 #[derive(Deserialize)]
 pub struct Engine {
+    #[serde(default)]
+    pub private: bool,
     pub source: String,
     pub nps: u64,
     pub presets: BTreeMap<String, BTreeMap<String, Value>>,
@@ -51,6 +53,7 @@ pub struct Api {
     workers_path: &'static str,
     logged_in: bool,
     read_password: Option<String>,
+    use_env: bool,
 }
 
 pub fn selector(css: &str) -> Selector {
@@ -67,6 +70,22 @@ impl std::fmt::Display for HttpStatus {
 }
 
 impl std::error::Error for HttpStatus {}
+
+#[derive(Debug)]
+struct LoginRequired;
+
+impl std::fmt::Display for LoginRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenBench login required")
+    }
+}
+
+pub fn login_required(err: &anyhow::Error) -> bool {
+    err.is::<LoginRequired>()
+        || err
+            .downcast_ref::<HttpStatus>()
+            .is_some_and(|s| matches!(s.0.as_u16(), 401 | 403))
+}
 
 pub fn temporary_read_failure(err: &anyhow::Error) -> bool {
     err.is::<reqwest::Error>()
@@ -153,7 +172,16 @@ impl Api {
             workers_path: "machines/",
             logged_in: false,
             read_password: None,
+            use_env: true,
         })
+    }
+
+    // Only the explicitly targeted profile may use a process-wide password.
+    // Every other profile has its own keyring entry, even in the same window.
+    pub fn dashboard(profile: &Profile, use_env: bool) -> Result<Self> {
+        let mut api = Self::new(profile, false)?;
+        api.use_env = use_env;
+        Ok(api)
     }
 
     // A watch can authenticate before opening the terminal. Background reads
@@ -247,19 +275,31 @@ impl Api {
         if let Some(secret) = &self.read_password {
             return Ok(Some(secret.clone()));
         }
-        self.profile.saved_password()
+        if self.use_env {
+            self.profile.saved_password()
+        } else {
+            self.profile.keyring_password()
+        }
     }
 
     fn password(&self) -> Result<String> {
         match self.saved_password()? {
             Some(p) => Ok(p),
+            None if !self.use_env => bail!("Missing credentials. Log in from Servers"),
             None => self.profile.enter_password(self.interactive),
         }
     }
 
     pub fn require_login(&mut self) -> Result<()> {
         if !self.logged_in {
-            self.login(&self.password()?)?;
+            let result = self.password().and_then(|p| self.login(&p));
+            if !self.interactive
+                && let Err(e) = &result
+                && !temporary_read_failure(e)
+            {
+                return result.context(LoginRequired);
+            }
+            result?;
         }
         Ok(())
     }
@@ -314,6 +354,18 @@ impl Api {
 
     pub fn catalog(&mut self) -> Result<Catalog> {
         decode(self.read(self.url("api/config/"))?, "configuration")
+    }
+
+    pub fn engine_sources(&mut self) -> Result<BTreeMap<String, String>> {
+        let data = self.read(self.url("api/buildinfo/"))?;
+        Ok(data
+            .as_object()
+            .context("Invalid engine directory")?
+            .iter()
+            .filter_map(|(name, engine)| {
+                Some((name.clone(), engine["source"].as_str()?.to_owned()))
+            })
+            .collect())
     }
 
     pub fn engine(&mut self, name: &str, kind: Kind) -> Result<Engine> {
@@ -415,6 +467,9 @@ impl Api {
         if self.redirects_to(&response, "login/") {
             self.require_login()?;
             response = get(self)?;
+            if self.redirects_to(&response, "login/") {
+                return Err(anyhow::anyhow!("Session expired")).context(LoginRequired);
+            }
         }
         Ok(response)
     }
@@ -504,4 +559,27 @@ impl Api {
         );
         Ok(())
     }
+}
+
+/// A separate, anonymous client. Never send OpenBench cookies to GitHub,
+/// follow repository redirects or run a Git remote helper.
+pub fn github_default_branch(source: &str) -> Option<String> {
+    let path = source
+        .strip_prefix("https://github.com/")?
+        .trim_end_matches('/');
+    let (owner, repo) = path.split_once('/')?;
+    let repo = repo.trim_end_matches(".git");
+    let mut url = Url::parse("https://api.github.com/repos/").ok()?;
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .push(owner)
+        .push(repo);
+    let client = client_builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let result = json(client.get(url).send().ok()?).ok()?;
+    let branch = result["default_branch"].as_str()?;
+    (!branch.is_empty() && !branch.chars().any(char::is_control)).then(|| branch.to_owned())
 }

@@ -157,7 +157,7 @@ pub(in crate::status) fn print_test(name: &str, t: &Test, color: bool) {
     print_lines(lines, color);
 }
 
-pub(super) fn details(
+pub(in crate::status) fn details(
     frame: &mut Frame<'_>,
     area: Rect,
     t: &Test,
@@ -300,12 +300,12 @@ fn settings(frame: &mut Frame<'_>, area: Rect, t: &Test) {
     }
 }
 
-pub(super) fn overview(
+pub(in crate::status) fn overview(
     frame: &mut Frame<'_>,
     area: Rect,
     t: &Test,
     h: &History,
-    graph: Graph,
+    graph: Chart,
     flash: bool,
     capacity: Option<Capacity>,
 ) {

@@ -34,7 +34,7 @@ impl Graph {
         }
     }
 
-    fn next(self, mode: &str) -> Self {
+    pub(super) fn next(self, mode: &str) -> Self {
         match self {
             Self::Llr => Self::Elo,
             Self::Elo => Self::Rate,
@@ -432,4 +432,4 @@ pub(super) fn run(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

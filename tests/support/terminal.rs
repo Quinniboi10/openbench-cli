@@ -24,6 +24,16 @@ fn terminal(lab: &Lab, args: &[&str], steps: &[(&str, &[u8])]) -> String {
 }
 
 fn capture(lab: &Lab, args: &[&str], steps: &[(&str, &[u8])], color: bool) -> String {
+    drive(lab, args, steps, color, |_| {})
+}
+
+fn drive(
+    lab: &Lab,
+    args: &[&str],
+    steps: &[(&str, &[u8])],
+    color: bool,
+    mut on_step: impl FnMut(usize),
+) -> String {
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let mut master = File::from(pty::openpt(flags).unwrap());
     pty::grantpt(&master).unwrap();
@@ -74,6 +84,7 @@ fn capture(lab: &Lab, args: &[&str], steps: &[(&str, &[u8])], color: bool) -> St
         if let Some((when, keys)) = steps.get(sent)
             && String::from_utf8_lossy(&log[since..]).contains(when)
         {
+            on_step(sent);
             master.write_all(keys).unwrap();
             since = log.len();
             sent += 1;
@@ -331,4 +342,302 @@ fn editing_config_and_switching_preset_in_review() {
         "8.0+0.08"
     );
     assert_eq!(saved, fs::read_to_string(&lab.config).unwrap());
+}
+
+#[test]
+fn manager_setup_verifies_the_profile_and_leaves_the_terminal_clean() {
+    let lab = Lab::new();
+    fs::remove_file(&lab.config).unwrap();
+    terminal(&lab, &[], &[("Name", b"\x1b")]);
+    assert!(!lab.config.exists());
+    let input = format!("{}\r", lab.url);
+    let log = terminal(
+        &lab,
+        &[],
+        &[
+            ("Name", b"home\r"),
+            ("URL", input.as_bytes()),
+            ("username", b"chessplayer\r"),
+            ("Chaos", b"q"),
+        ],
+    );
+    assert!(log.contains("Verified"));
+    let profiles = fs::read_to_string(&lab.config).unwrap();
+    lab.assert_no_secret(&profiles);
+    assert!(profiles.contains("[servers.home]"));
+    let state = lab.state.lock().unwrap();
+    assert_eq!(
+        &state.requests[..4],
+        [
+            "GET /api/config/",
+            "GET /login/",
+            "POST /login/",
+            "GET /profile/"
+        ]
+    );
+}
+
+#[test]
+fn manager_polls_both_kinds_and_filtered_servers_with_overlapping_ids() {
+    let lab = Lab::new();
+    let second = Lab::new();
+    lab.configure(&format!(
+        "[servers.other]\nusername='other'\nurl='{}'",
+        second.url
+    ));
+    let log = terminal(
+        &lab,
+        &["--server", "lab"],
+        &[
+            ("31.6", b"s"),
+            ("Show server", b"\x1b[H\r"),
+            ("2 running", b"\t"),
+            ("60.0%", b"\r"),
+            ("Games per hour", b"]"),
+            ("6h", b"g"),
+            ("latest", b"\x1b"),
+            ("Inspect", b"q"),
+        ],
+    );
+    assert!(log.contains("other") && log.contains("lab"));
+    for l in [&lab, &second] {
+        assert!(l.writes().is_empty());
+        let s = l.state.lock().unwrap();
+        assert_eq!(s.requests.iter().filter(|r| *r == "GET /index/").count(), 1);
+        assert_eq!(
+            s.requests.iter().filter(|r| *r == "GET /machines/").count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn manager_creation_and_preview_reuse_validation_and_isolate_repositories() {
+    let lab = Lab::new();
+    lab.checkout();
+    let preview = terminal(
+        &lab,
+        &[],
+        &[
+            ("Chaos", b"p"),
+            ("Select", b"\r"),
+            ("checkout", b"\r"),
+            ("Finish", b"\r"),
+            ("Inspect", b"q"),
+        ],
+    );
+    assert!(preview.contains("3216531") && preview.contains("1234567"));
+    assert!(lab.writes().is_empty());
+    let log = terminal(
+        &lab,
+        &[],
+        &[
+            ("Chaos", b"n"),
+            ("Select", b"\r"),
+            ("checkout", b"chaos\r"),
+            ("development", b"\r"),
+            ("Clear", b"patch\r"),
+            ("Submit", b"\x1b[H\r"),
+            ("Submitted", b"q"),
+        ],
+    );
+    assert!(log.contains("(server)"));
+    assert_eq!(lab.writes(), ["POST /test/new/"]);
+    let state = lab.state.lock().unwrap();
+    let fields = &state.forms[0];
+    for (key, value) in [
+        ("dev_engine", "Chaos"),
+        ("dev_branch", "patch"),
+        ("base_branch", "trunk"),
+        ("dev_bench", ""),
+        ("base_bench", ""),
+        ("info", ""),
+    ] {
+        assert_eq!(fields[key], value);
+    }
+}
+
+#[test]
+fn manager_stopping_needs_typed_confirmation_and_never_deletes() {
+    let lab = Lab::new();
+    terminal(
+        &lab,
+        &[],
+        &[
+            ("Chaos", b"\r"),
+            ("Performance", b"x"),
+            ("confirm", b"y\r"),
+            ("Performance", b"q"),
+        ],
+    );
+    assert!(lab.writes().is_empty());
+    let log = terminal(
+        &lab,
+        &[],
+        &[
+            ("Chaos", b"\r"),
+            ("Performance", b"x"),
+            ("confirm", b"yes\r"),
+            ("Dismiss", b"\rq"),
+        ],
+    );
+    assert!(log.contains("preserved"));
+    assert_eq!(lab.writes(), ["POST /test/1/STOP/"]);
+}
+
+#[test]
+fn manager_offline_server_recovers_without_losing_the_session() {
+    let lab = Lab::new();
+    lab.state.lock().unwrap().index_failures = 1;
+    let log = terminal(&lab, &[], &[("Offline", b"r"), ("Chaos", b"q")]);
+    assert!(log.contains("connected"));
+    assert!(lab.writes().is_empty());
+}
+
+#[test]
+fn manager_can_save_a_completed_datagen_by_id() {
+    let lab = Lab::new();
+    let bytes = include_bytes!("../fixtures/7.pgn.tar");
+    lab.state.lock().unwrap().archive = Some(bytes.to_vec());
+    terminal(
+        &lab,
+        &[],
+        &[
+            ("Chaos", b"\t"),
+            ("60.0%", b"a"),
+            ("Select", b"\r"),
+            ("ID", b"7\r"),
+            ("archive", b"\r"),
+            ("Saved", b"q"),
+        ],
+    );
+    assert_eq!(fs::read(lab.repo.join("7.pgn.tar")).unwrap(), bytes);
+    assert!(lab.writes().is_empty());
+}
+
+#[test]
+fn manager_tracks_hidden_jobs_and_queues_results_while_editing_preferences() {
+    let lab = Lab::new();
+    lab.configure("[display]\nrefresh_interval=1");
+    let mut observed_in_form = false;
+    let log = drive(
+        &lab,
+        &[],
+        &[
+            ("Chaos", b","),
+            ("Configuration", b"\x1b"),
+            ("Dismiss", b"\rq"),
+        ],
+        false,
+        |step| {
+            if step != 1 {
+                return;
+            }
+            {
+                let mut server = lab.state.lock().unwrap();
+                server.index = Some(
+                    r#"<table><tr><th>Active</th></tr>
+                <tr><td><a href="/user/other/">other</a><div class="owner-engine">Chaos</div></td>
+                <td><a href="/test/1/">lmr</a></td><td class="statblock">LLR: -0.10<br>Games: 12 W: 2 L: 4 D: 6</td></tr>
+                <tr><th>Finished</th></tr></table>"#,
+                );
+                server.finish_datagen = Some(1);
+            }
+            // Keep the editor open until the reader verifies the missing DataGen.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(3) {
+                if lab
+                    .state
+                    .lock()
+                    .unwrap()
+                    .requests
+                    .iter()
+                    .any(|s| s == "GET /api/workload/4/info/")
+                {
+                    observed_in_form = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        },
+    );
+    assert!(observed_in_form);
+    assert!(log.contains("Completed"));
+    assert!(lab.writes().is_empty());
+}
+
+#[test]
+fn manager_server_filter_never_changes_which_account_is_mine() {
+    let lab = Lab::new();
+    let second = Lab::new();
+    lab.configure(&format!(
+        "[servers.other]\nusername='other'\nurl='{}'",
+        second.url
+    ));
+    let log = terminal(
+        &lab,
+        &[],
+        &[("2 running", b"m"), ("Mine", b"\r"), ("Performance", b"q")],
+    );
+    assert!(log.contains("Mine"));
+    assert!(
+        second
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|s| s == "GET /api/workload/1/info/")
+    );
+    assert!(lab.writes().is_empty() && second.writes().is_empty());
+}
+
+#[test]
+fn manager_unavailable_login_leaves_the_healthy_server_usable() {
+    let lab = Lab::new();
+    let other = Lab::new();
+    lab.state.lock().unwrap().private = true;
+    lab.state.lock().unwrap().login_fails = true;
+    lab.configure(&format!(
+        "[servers.other]\nusername='other'\nurl='{}'",
+        other.url
+    ));
+    let log = terminal(&lab, &[], &[("Login", b"\r"), ("Performance", b"q")]);
+    assert!(log.contains("Chaos"));
+    assert_eq!(
+        lab.state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|s| *s == "POST /login/")
+            .count(),
+        1
+    );
+    assert!(other.writes().is_empty());
+}
+
+#[test]
+fn manager_datagen_creation_offers_server_engine_and_review_even_with_a_filter() {
+    let lab = Lab::new();
+    lab.checkout();
+    terminal(
+        &lab,
+        &["--server", "lab"],
+        &[
+            ("Chaos", b"\t"),
+            ("60.0%", b"n"),
+            ("Select", b"\r"),
+            ("checkout", b"\r"),
+            ("target", b"\r"),
+            ("Clear", b"2500\r"),
+            ("Submit", b"\x1b[H\r"),
+            ("Submitted", b"q"),
+        ],
+    );
+    assert_eq!(lab.writes(), ["POST /datagen/new/"]);
+    let state = lab.state.lock().unwrap();
+    assert_eq!(state.forms[0]["dev_engine"], "Prelude");
+    assert_eq!(state.forms[0]["datagen_max_games"], "2500");
+    assert_eq!(state.forms[0]["dev_branch"], state.forms[0]["base_branch"]);
 }

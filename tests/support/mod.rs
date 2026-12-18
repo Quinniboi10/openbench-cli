@@ -18,6 +18,7 @@ pub struct State {
     pub login_fails: bool,
     pub index: Option<&'static str>,
     pub invalid_catalog: bool,
+    pub index_failures: usize,
     pub private: bool,
     pub bad_reply: bool,
     pub reject_stop: bool,
@@ -104,6 +105,11 @@ fn serve(mut req: Request, state: &mut State, secret: &str) {
         }
         ("GET", "/machines/") => include_str!("../fixtures/machines.html").into(),
         ("GET", "/workers/") => include_str!("../fixtures/workers.html").into(),
+        ("GET", "/index/") if state.index_failures > 0 => {
+            state.index_failures -= 1;
+            status = 503;
+            String::new()
+        }
         ("GET", "/index/") if state.private && !logged_in => {
             status = 302;
             headers.push(("Location", "/login/"));
@@ -125,6 +131,15 @@ fn serve(mut req: Request, state: &mut State, secret: &str) {
         ("GET", "/api/config/") => {
             json!({"engines":["Prelude","Chaos"],"books":{"book.epd":{}}}).to_string()
         }
+        ("GET", "/api/buildinfo/") => json!({
+            "Prelude":{"source":"https://github.com/example/Prelude"},
+            "Chaos":{"source":"https://github.com/chessplayer/Chaos"},
+        }).to_string(),
+        ("GET", "/api/config/Chaos/") => json!({
+            "source":"https://github.com/chessplayer/Chaos","nps":1000000, "private":true,
+            "test_presets":{"STC":{"book_name":"book.epd","test_bounds":"[0.00, 5.00]","base_branch":"trunk"}},
+            "datagen_presets":{"default":{}}
+        }).to_string(),
         ("GET", "/api/config/Prelude/") => json!({
             "source":"https://github.com/example/Prelude","nps":1500000,
             "datagen_presets":state.datagen_presets.as_ref().unwrap_or(&json!({"default":{}})),
@@ -136,7 +151,7 @@ fn serve(mut req: Request, state: &mut State, secret: &str) {
             }
         })
         .to_string(),
-        ("GET", "/api/networks/Prelude/") => json!({
+        ("GET", "/api/networks/Prelude/" | "/api/networks/Chaos/") => json!({
             "default":{"name":"prelude08","sha256":"11111111"},
             "networks":[{"name":"prelude08","sha256":"11111111","default":true},
                 {"name":"prelude09","sha256":"22222222"},

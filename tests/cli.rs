@@ -566,3 +566,17 @@ fn server_setup_does_not_fetch_the_test_index() {
         ]
     );
 }
+
+#[test]
+fn manager_requires_a_terminal_before_contacting_any_server() {
+    let lab = Lab::new();
+    for args in [&[][..], &["--headless"], &["--server", "lab"]] {
+        let result = lab.cmd(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(message.contains("interactive terminal") && message.contains("Usage:"));
+    }
+    assert!(lab.ok(&["--help"]).0.contains("manage all servers"));
+    assert!(lab.state.lock().unwrap().requests.is_empty());
+}

@@ -2,7 +2,7 @@ use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Test,
     DataGen,
@@ -25,7 +25,13 @@ impl Kind {
 }
 
 #[derive(Parser)]
-#[command(name = "openbench", version, about, disable_help_subcommand = true)]
+#[command(
+    name = "openbench",
+    version,
+    about,
+    disable_help_subcommand = true,
+    after_help = "Run openbench without a command in a terminal to manage all servers."
+)]
 pub struct Cli {
     /// Use a named server instead of the default
     #[arg(long, global = true, value_name = "NAME")]
@@ -34,7 +40,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub headless: bool,
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Subcommand)]

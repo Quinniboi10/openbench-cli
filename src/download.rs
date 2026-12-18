@@ -15,6 +15,11 @@ struct ArchiveInfo {
 }
 
 pub fn run(api: &mut Api, id: u64, output: Option<PathBuf>) -> Result<()> {
+    println!("{}", save(api, id, output)?);
+    Ok(())
+}
+
+pub fn save(api: &mut Api, id: u64, output: Option<PathBuf>) -> Result<String> {
     let path = output.unwrap_or_else(|| format!("{id}.pgn.tar").into());
     ensure!(
         !path.try_exists()?,
@@ -56,9 +61,8 @@ pub fn run(api: &mut Api, id: u64, output: Option<PathBuf>) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist_noclobber(&path)
         .with_context(|| format!("Cannot save {}", path.display()))?;
-    println!(
+    Ok(format!(
         "Saved DataGen #{id} to {} ({size} bytes).",
         plain(&path.to_string_lossy())
-    );
-    Ok(())
+    ))
 }

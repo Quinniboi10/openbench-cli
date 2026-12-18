@@ -3,8 +3,9 @@ mod dashboard;
 mod graph;
 mod inspection;
 
-pub(super) use dashboard::print_table;
+pub(super) use dashboard::{Entry, print_table, queue};
 pub(super) use inspection::print_test;
+pub(super) use inspection::{details, overview};
 
 use super::{
     Kind, Test,
@@ -23,11 +24,11 @@ use ratatui::{
 };
 use std::time::{Duration, Instant};
 
-const LAVENDER: Color = Color::Rgb(196, 181, 232);
-const MUTED: Color = Color::Rgb(139, 151, 174);
-const RULE: Color = Color::Rgb(100, 112, 137);
+pub(super) const LAVENDER: Color = Color::Rgb(196, 181, 232);
+pub(super) const MUTED: Color = Color::Rgb(139, 151, 174);
+pub(super) const RULE: Color = Color::Rgb(100, 112, 137);
 
-fn count(n: u64) -> String {
+pub(super) fn count(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -39,7 +40,7 @@ fn count(n: u64) -> String {
     out
 }
 
-fn duration(secs: u64) -> String {
+pub(super) fn duration(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
@@ -49,7 +50,7 @@ fn duration(secs: u64) -> String {
 
 // Truncate on grapheme boundaries and measure terminal cells, including wide
 // characters in names. Always sanitize server-provided text before displaying it.
-fn fit(text: &str, width: usize) -> String {
+pub(super) fn fit(text: &str, width: usize) -> String {
     let text = plain(text);
     let line = Line::from(text.as_str());
     if line.width() <= width {
@@ -70,11 +71,11 @@ fn fit(text: &str, width: usize) -> String {
     out
 }
 
-fn pad(area: Rect) -> Rect {
+pub(super) fn pad(area: Rect) -> Rect {
     area.inner(Margin::new(u16::from(area.width >= 42), 0))
 }
 
-fn row(area: Rect, i: u16) -> Rect {
+pub(super) fn row(area: Rect, i: u16) -> Rect {
     Rect::new(
         area.x,
         area.y.saturating_add(i),
@@ -83,7 +84,7 @@ fn row(area: Rect, i: u16) -> Rect {
     )
 }
 
-fn panel(frame: &mut Frame<'_>, area: Rect, title: Line<'_>) -> Rect {
+pub(super) fn panel(frame: &mut Frame<'_>, area: Rect, title: Line<'_>) -> Rect {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(RULE)
@@ -94,15 +95,15 @@ fn panel(frame: &mut Frame<'_>, area: Rect, title: Line<'_>) -> Rect {
     inner
 }
 
-fn title(text: &str) -> Line<'static> {
+pub(super) fn title(text: &str) -> Line<'static> {
     Line::from(span(format!(" {text} "), ui::BLUE).bold())
 }
 
-fn rule(width: usize) -> Line<'static> {
+pub(super) fn rule(width: usize) -> Line<'static> {
     Line::from("─".repeat(width).fg(RULE))
 }
 
-fn columns(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {
+pub(super) fn columns(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {
     let space = width.saturating_sub(left.width() + right.width());
     if space == 0 {
         return left;
@@ -173,6 +174,40 @@ fn eta(history: &History, remaining: u64) -> String {
             }
         },
     )
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Window(usize);
+
+impl Window {
+    const RANGES: [(&'static str, u64); 5] = [
+        ("All", 0),
+        ("6h", 21600),
+        ("1h", 3600),
+        ("30m", 1800),
+        ("5m", 300),
+    ];
+
+    pub fn zoom(&mut self, closer: bool) {
+        self.0 = if closer {
+            (self.0 + 1).min(Self::RANGES.len() - 1)
+        } else {
+            self.0.saturating_sub(1)
+        };
+    }
+
+    pub fn label(self) -> &'static str {
+        Self::RANGES[self.0].0
+    }
+
+    fn includes(self, age: Duration) -> bool {
+        self.0 == 0 || age <= Duration::from_secs(Self::RANGES[self.0].1)
+    }
+}
+
+pub(super) struct Chart {
+    pub graph: Graph,
+    pub window: Option<Window>,
 }
 
 fn header(w: &Watch<'_>, width: usize, now: Instant) -> Line<'static> {
@@ -312,7 +347,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, w: &mut Watch<'_>, now: Instant, color
                 area,
                 test,
                 &w.histories[&test.id],
-                w.graph,
+                Chart {
+                    graph: w.graph,
+                    window: None,
+                },
                 flash,
                 capacity,
             );
@@ -320,6 +358,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, w: &mut Watch<'_>, now: Instant, color
     } else {
         dashboard::draw(frame, area, w, flash);
     }
+    apply_color(frame, color);
+}
+
+pub(super) fn apply_color(frame: &mut Frame<'_>, color: bool) {
     if !color {
         for cell in &mut frame.buffer_mut().content {
             cell.set_fg(Color::Reset).set_bg(Color::Reset);

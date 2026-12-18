@@ -20,7 +20,7 @@ fn watch(now: Instant) -> Watch<'static> {
     )
 }
 
-fn sample() -> Test {
+pub(in crate::status) fn sample() -> Test {
     serde_json::from_value(json!({
         "id":1842, "test_mode":"SPRT", "author":"quinn",
         "dev_engine":"Prelude","base_engine":"Prelude",
@@ -38,7 +38,7 @@ fn sample() -> Test {
     .unwrap()
 }
 
-fn row(id: u64) -> Summary {
+pub(in crate::status) fn row(id: u64) -> Summary {
     let mut t = sample();
     if id == 1841 {
         t.dev_engine = "Chaos".into();
@@ -68,7 +68,7 @@ fn row(id: u64) -> Summary {
     }
 }
 
-fn datagen_row(id: u64, games: u64, target: u64) -> Summary {
+pub(in crate::status) fn datagen_row(id: u64, games: u64, target: u64) -> Summary {
     Summary {
         test_mode: "DATAGEN".into(),
         games: Some(games),

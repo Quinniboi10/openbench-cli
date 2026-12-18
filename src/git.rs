@@ -43,7 +43,26 @@ fn repo_name(s: &str) -> &str {
         .trim_end_matches(".git")
 }
 
+// Parse repository URLs only. Never use Git's human-readable author name as
+// an account ID, and never retain credentials embedded in an HTTPS remote.
+pub fn github_owner(url: &str) -> Option<String> {
+    let path = if let Some(path) = url.strip_prefix("git@github.com:") {
+        path.to_owned()
+    } else {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        if parsed.host_str()? != "github.com" {
+            return None;
+        }
+        parsed.path().trim_start_matches('/').to_owned()
+    };
+    let (owner, repo) = path.trim_end_matches('/').split_once('/')?;
+    (!owner.is_empty() && !repo.is_empty() && !repo.contains('/')).then(|| owner.to_owned())
+}
+
+#[derive(Default)]
 pub struct Repo {
+    pub owner: Option<String>,
+    pub remote_only: bool,
     names: Vec<String>,
     pub current: Option<String>,
     pub default_branch: Option<String>,
@@ -67,14 +86,13 @@ impl Repo {
     pub fn discover(git_cfg: &config::Git) -> Self {
         let remote = git_cfg.remote.clone();
         let prefix = format!("refs/remotes/{remote}/");
-        let names = [
-            git(&["rev-parse", "--show-toplevel"]),
-            git(&["remote", "get-url", &remote]),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|s| repo_name(&s).to_string())
-        .collect();
+        let origin = git(&["remote", "get-url", &remote]);
+        let owner = origin.as_deref().and_then(github_owner);
+        let names = [origin, git(&["rev-parse", "--show-toplevel"])]
+            .into_iter()
+            .flatten()
+            .map(|s| repo_name(&s).to_string())
+            .collect();
         let current = git(&["symbolic-ref", "--quiet", "--short", "HEAD"]).or_else(|| sha("HEAD"));
         let dirty =
             git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
@@ -100,6 +118,8 @@ impl Repo {
                 Some(name.to_owned())
             });
         Self {
+            owner,
+            remote_only: false,
             names,
             current,
             default_branch,
@@ -108,6 +128,31 @@ impl Repo {
             branches,
             warnings,
         }
+    }
+
+    #[cfg(test)]
+    pub fn test_checkout(engine: &str, owner: &str) -> Self {
+        Self {
+            current: Some("patch".into()),
+            names: vec![engine.into()],
+            owner: Some(owner.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn for_server(default_branch: Option<String>) -> Self {
+        Self {
+            default_branch,
+            remote_only: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn matches(&self, engine: &str, source: &str) -> bool {
+        self.current.is_some()
+            && self.names.first().is_some_and(|name| {
+                name.eq_ignore_ascii_case(engine) || name.eq_ignore_ascii_case(repo_name(source))
+            })
     }
 
     pub fn engine(&self, names: &[String]) -> Option<String> {
@@ -167,6 +212,9 @@ impl Repo {
                 && !name.chars().any(|c| c.is_control() || c.is_whitespace()),
             "Invalid Git branch or revision"
         );
+        if self.remote_only {
+            return Ok(Revision::default());
+        }
         let tracked = self.branches.get(name);
         let local = sha(name);
         let mut result = Revision::default();
@@ -252,6 +300,22 @@ fn parse_message(message: &str) -> (Option<String>, Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_uses_only_the_remote_host_and_namespace() {
+        for url in [
+            "git@github.com:Dev/Engine.git",
+            "https://github.com/Dev/Engine",
+            "ssh://git@github.com/Dev/Engine.git",
+        ] {
+            assert_eq!(github_owner(url).as_deref(), Some("Dev"));
+        }
+        assert!(github_owner("https://github.com.example.org/Dev/Engine").is_none());
+        assert!(github_owner("/tmp/Engine").is_none());
+        let remote = Repo::for_server(Some("trunk".into()));
+        assert!(remote.revision("HEAD", true).unwrap().commit.is_none());
+        assert!(remote.revision("-bad", true).is_err());
+    }
+
     #[test]
     fn preserves_subject_and_last_bench() {
         for (message, expected, bench) in [

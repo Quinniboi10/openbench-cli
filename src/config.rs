@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub default_server: Option<String>,
@@ -34,7 +34,7 @@ pub struct Profile {
     pub default_datagen_preset: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Engine {
     pub default_preset: Option<String>,
@@ -42,7 +42,7 @@ pub struct Engine {
     pub base: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Git {
     pub remote: String,
@@ -65,7 +65,7 @@ pub enum Color {
     Never,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Display {
     pub color: Color,
@@ -229,6 +229,10 @@ impl Profile {
                     .map_err(|_| anyhow::anyhow!("Invalid OPENBENCH_PASSWORD"))?,
             ));
         }
+        self.keyring_password()
+    }
+
+    pub fn keyring_password(&self) -> Result<Option<String>> {
         Ok(self.entry()?.get_password().ok())
     }
 
@@ -247,10 +251,18 @@ impl Profile {
     }
 
     pub fn remember(&self, password: &str) -> Result<()> {
-        if env::var_os("OPENBENCH_PASSWORD").is_none() {
-            self.entry()?.set_password(password).map_err(|_| anyhow::anyhow!("Cannot save password to the system keyring. Unlock it or use OPENBENCH_PASSWORD"))?;
+        if env::var_os("OPENBENCH_PASSWORD").is_some() {
+            return Ok(());
         }
-        Ok(())
+        self.store_password(password)
+    }
+
+    pub fn store_password(&self, password: &str) -> Result<()> {
+        self.entry()?.set_password(password).map_err(|_| {
+            anyhow::anyhow!(
+                "Cannot save password to the system keyring. Unlock it or use OPENBENCH_PASSWORD"
+            )
+        })
     }
 
     pub fn forget(&self) {

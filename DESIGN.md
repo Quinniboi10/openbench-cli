@@ -1,9 +1,57 @@
 # openbench reference and design
 
-[Quick start](README.md) · [Servers](#profiles-and-credentials) · [Settings](#preferences) · [Test options](#create-and-preview) · [DataGen](#datagen) · [Dashboard](#live-dashboard) · [Scripting](#scripting) · [Development](#development)
+[Quick start](README.md) · [Dashboard](#interactive-manager) · [Servers](#profiles-and-credentials) · [Settings](#preferences) · [Test options](#create-and-preview) · [DataGen](#datagen) · [Scripting](#scripting) · [Development](#development)
 
 The Rust CLI targets upstream OpenBench and supports MattBench. It uses the
 server's registered engine repositories. No local engine build is needed.
+
+## Interactive manager
+
+Run `openbench` in a terminal. First launch opens server setup. Each session
+starts on **Tests** with all users and servers visible. Use
+`openbench --server lab` to start with a filter. All configured servers keep
+updating, including while you inspect one workload or edit a form.
+
+| Key | Action |
+| --- | --- |
+| Tab / Shift+Tab | Switch between Tests, DataGen, Presets, Servers and Settings |
+| ↑ / ↓ or `k` / `j` | Select a row. Go above the first row to focus navigation |
+| Enter / Esc | Open or go back |
+| `s` / `m` | Choose a server or All servers / toggle your workloads |
+| `n` / `p` | Create or preview on the current workload page |
+| `i` | Inspect a workload by server and ID |
+| `g` / `d` | Cycle graphs / show details |
+| `[` / `]` | Zoom out / in through 5m, 30m, 1h, 6h and All |
+| `x` | Stop the inspected workload. Type `yes` and press Enter to keep its results and stop play |
+| `a` | Save a finished DataGen archive from inspection or by ID |
+| `r` / `,` | Refresh / edit preferences |
+| `?` / `q` | Show shortcuts / quit and leave workloads running |
+
+**Creation.** Choose a server and engine every time. The current checkout
+comes first, followed by engines whose GitHub owner matches your Git remote
+owner or profile username. The review screen uses the same presets and
+validation as the direct commands. If you choose another engine, enter the
+development branch or commit. For tests without a configured base, the
+manager looks up the public repository's default branch on GitHub. Enter it
+manually if unavailable. DataGen still defaults to self-play. Fields marked
+**Auto (server)** let OpenBench read the selected commit when you submit.
+
+**Monitoring.** Each profile has its own reader. One index read covers
+both queues. A worker directory read supplies capacity for active jobs.
+Inspections and result checks use individual workload reads. The manager
+keeps the last reading on a failed refresh. Use **Servers** to check the
+error, reconnect, sign in, add a server or remove a profile.
+
+**Lifetime.** History stays in memory. Each active job keeps up to 32,768
+readings before older points are thinned. Completion notices for your jobs
+and the job under inspection wait until you're back from editing. Press
+Enter to dismiss. A final inspection stays available until you leave it.
+Quitting ends all polling and releases all history.
+
+The manager requires an interactive terminal. For multiple profiles,
+`OPENBENCH_PASSWORD` applies only to the startup `--server` or the default
+profile. Other profiles use their own keyring entries. Filtering the list
+doesn't change where that password can be used.
 
 ## Commands
 
@@ -18,7 +66,7 @@ Run `openbench --help` for all commands or `openbench new --help` for test optio
 | List active and pending tests | `openbench status` |
 | List only your tests | `openbench status --mine` |
 | Inspect a test by ID | `openbench status 1234` |
-| Open the live dashboard | `openbench status --watch` |
+| Watch one server's test queue | `openbench status --watch` |
 | Watch one test every five seconds | `openbench status 1234 --watch --interval 5` |
 | Stop a test | `openbench stop 1234` |
 
@@ -248,7 +296,7 @@ test finishes. A test opened from the dashboard stays open until you go back.
 - **MNPS** estimates millions of nodes per second. For each worker, the CLI
   averages the displayed development and base benchmark speeds, multiplies by
   assigned threads, then sums the contributions across the test.
-- **Graphs** keep up to 120 readings per test in memory for this watch.
+- **Direct watches** keep up to 120 readings per test in memory.
   Games per second uses the last 30 seconds or one longer interval. Fixed
   games show an ETA once the rate is positive. The SPRT marker shows the
   current LLR between the two decision bounds.

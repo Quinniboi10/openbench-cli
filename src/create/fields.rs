@@ -273,7 +273,13 @@ pub fn validate_source(source: &str) -> Result<()> {
 
 /// Return the exact form only after validation. Keep network identifiers
 /// out of the editable draft, diagnostics and preview.
-pub fn payload(kind: Kind, fields: &Fields, catalog: &Catalog, nets: &Networks) -> Result<Fields> {
+pub fn payload(
+    kind: Kind,
+    fields: &Fields,
+    catalog: &Catalog,
+    nets: &Networks,
+    server_bench: bool,
+) -> Result<Fields> {
     let mut f = fields.clone();
     match kind {
         Kind::Test => validate_sprt(&mut f)?,
@@ -288,9 +294,10 @@ pub fn payload(kind: Kind, fields: &Fields, catalog: &Catalog, nets: &Networks) 
         );
         let bench = &f[&format!("{side}_bench")];
         ensure!(
-            bench
-                .parse::<u64>()
-                .is_ok_and(|n| n > 0 && n <= i64::MAX as u64),
+            (server_bench && bench.is_empty())
+                || bench
+                    .parse::<u64>()
+                    .is_ok_and(|n| n > 0 && n <= i64::MAX as u64),
             "Missing or invalid {side} bench. Supply --{side}-bench COUNT for this revision"
         );
         ensure!(

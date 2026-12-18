@@ -1,4 +1,5 @@
 mod fields;
+pub mod manager;
 
 use crate::{
     Mode,
@@ -77,6 +78,24 @@ fn sprt_names(engine: &Engine) -> Result<Vec<String>> {
     Ok(names)
 }
 
+fn preset_details(
+    api: &mut Api,
+    engine: &Engine,
+    name: &str,
+    kind: Kind,
+    selected: &str,
+) -> Result<Fields> {
+    let mut settings = Fields::new();
+    if let Some(default) = engine.presets.get("default") {
+        settings = fields::preset(kind, default)?;
+    }
+    settings.extend(fields::preset(kind, &engine.presets[selected])?);
+    if kind == Kind::DataGen && settings.keys().any(|key| key.ends_with("_network")) {
+        fields::network_names(&mut settings, &api.networks(name)?);
+    }
+    Ok(settings)
+}
+
 pub fn presets(
     api: &mut Api,
     cfg: &Config,
@@ -92,14 +111,7 @@ pub fn presets(
     let names = preset_names(&engine);
     if let Some(preset) = preset {
         let selected = select_name("preset", &names, &preset)?;
-        let mut settings = Fields::new();
-        if let Some(default) = engine.presets.get("default") {
-            settings = fields::preset(kind, default)?;
-        }
-        settings.extend(fields::preset(kind, &engine.presets[&selected])?);
-        if kind == Kind::DataGen && settings.keys().any(|key| key.ends_with("_network")) {
-            fields::network_names(&mut settings, &api.networks(&name)?);
-        }
+        let settings = preset_details(api, &engine, &name, kind, &selected)?;
         println!("{} / {}", plain(&name), plain(&selected));
         for (k, v) in settings {
             println!("  {k:<20} {}", plain(&v));
@@ -131,14 +143,18 @@ pub fn presets(
     Ok(())
 }
 
-fn preference(key: &str, layers: &[(&str, Option<&str>)]) -> Option<String> {
+fn preference(
+    key: &str,
+    layers: &[(&str, Option<&str>)],
+    warnings: &mut Vec<String>,
+) -> Option<String> {
     let mut choice = None;
     for &(source, item) in layers {
         let Some(value) = item else { continue };
         if let Some((prev, lower)) = choice
             && lower != value
         {
-            warn(&format!(
+            warnings.push(format!(
                 "{key} '{value}' ({source}) overrides '{lower}' ({prev})"
             ));
         }
@@ -150,6 +166,7 @@ fn preference(key: &str, layers: &[(&str, Option<&str>)]) -> Option<String> {
 struct Inputs<'a> {
     kind: Kind,
     repo: &'a Repo,
+    warnings: Vec<String>,
     engine_name: &'a str,
     engine: &'a Engine,
     nets: &'a Networks,
@@ -165,6 +182,7 @@ struct Draft {
     dev: Revision,
     base: Revision,
     warnings: Vec<String>,
+    server_bench: bool,
 }
 
 impl Inputs<'_> {
@@ -199,7 +217,7 @@ impl Inputs<'_> {
         if let Some(base) = self.base {
             preferences.insert("base_branch".into(), base.into());
         }
-        let mut warnings = vec![];
+        let mut warnings = self.warnings.clone();
         let mut sources = std::collections::BTreeMap::new();
         for (source, layer) in [
             ("preset", &settings),
@@ -278,6 +296,7 @@ impl Inputs<'_> {
             dev,
             base,
             warnings,
+            server_bench: self.repo.remote_only,
         })
     }
 }
@@ -334,7 +353,12 @@ impl Draft {
             ("draw_adj", "Draw adjudication"),
         ] {
             let Some(value) = f.get(key) else { continue };
-            let value = if value.is_empty() && key.ends_with("_network") {
+            let value = if self.server_bench
+                && value.is_empty()
+                && (key.ends_with("_bench") || key == "info")
+            {
+                "Auto (server)".into()
+            } else if value.is_empty() && key.ends_with("_network") {
                 "(none)".into()
             } else {
                 value.clone()
@@ -361,7 +385,13 @@ impl Draft {
     }
 
     fn payload(&self, inputs: &Inputs, mode: Mode, dry_run: bool) -> Result<Fields> {
-        let mut form = fields::payload(self.kind, &self.values, inputs.catalog, inputs.nets)?;
+        let mut form = fields::payload(
+            self.kind,
+            &self.values,
+            inputs.catalog,
+            inputs.nets,
+            self.server_bench,
+        )?;
         for (side, rev) in [("dev", &self.dev), ("base", &self.base)] {
             if rev.unpublished {
                 ensure!(
@@ -383,6 +413,7 @@ impl Draft {
 }
 
 fn review(
+    screen: &mut Screen,
     inputs: &Inputs,
     server: &str,
     mode: Mode,
@@ -390,7 +421,6 @@ fn review(
     edits: &mut Fields,
     dry_run: bool,
 ) -> Result<Option<Draft>> {
-    let mut screen = Screen::open(mode)?;
     let mut pos = 0;
     loop {
         let draft = inputs.resolve(preset, edits)?;
@@ -399,9 +429,22 @@ fn review(
             .values
             .get("datagen_max_games")
             .is_some_and(String::is_empty);
+        let missing_rev = if inputs.repo.remote_only && draft.values["dev_branch"].is_empty() {
+            Some(("dev_branch", "Development"))
+        } else if inputs.repo.remote_only && draft.values["base_branch"].is_empty() {
+            Some(("base_branch", "Base"))
+        } else {
+            None
+        };
         let mut rows = vec![(
             "action",
-            if needs_games {
+            if let Some((_, label)) = missing_rev {
+                if label == "Development" {
+                    "Set development"
+                } else {
+                    "Set base"
+                }
+            } else if needs_games {
                 "Set game target"
             } else if validation.is_err() {
                 "Fix errors to continue"
@@ -417,6 +460,7 @@ fn review(
         )];
         if let Err(e) = &validation
             && !needs_games
+            && missing_rev.is_none()
         {
             rows.push(("", format!("! {e}"), String::new()));
         }
@@ -442,6 +486,13 @@ fn review(
         let (key, label, _) = &rows[i];
         let value = match *key {
             "action" if validation.is_ok() => return Ok(Some(draft)),
+            "action" if missing_rev.is_some() => {
+                let (key, label) = missing_rev.unwrap();
+                if let Some(value) = screen.edit(label, "")? {
+                    edits.insert(key.into(), value);
+                }
+                continue;
+            }
             "action" if needs_games => {
                 if let Some(games) = screen.edit("Game target", "")? {
                     edits.insert("datagen_max_games".into(), games);
@@ -499,11 +550,49 @@ pub fn run<T: clap::Args + Default + serde::Serialize + serde::de::DeserializeOw
     api: &mut Api,
     cfg: &Config,
     server: &str,
-    profile: &Profile,
     mode: Mode,
     kind: Kind,
     new: New<T>,
 ) -> Result<()> {
+    let workflow = Workflow {
+        api,
+        cfg,
+        server,
+        mode,
+        kind,
+        screen: None,
+    };
+    execute(workflow, new).map(|_| ())
+}
+
+struct Workflow<'a> {
+    api: &'a mut Api,
+    cfg: &'a Config,
+    server: &'a str,
+    mode: Mode,
+    kind: Kind,
+    screen: Option<&'a mut Screen>,
+}
+
+pub struct Submission {
+    pub engine: String,
+    pub dev: String,
+}
+
+fn execute<T: clap::Args + Default + serde::Serialize + serde::de::DeserializeOwned>(
+    workflow: Workflow<'_>,
+    new: New<T>,
+) -> Result<Option<Submission>> {
+    let Workflow {
+        api,
+        cfg,
+        server,
+        mode,
+        kind,
+        mut screen,
+    } = workflow;
+    let profile = &cfg.servers[server];
+    let mut warnings = vec![];
     if !new.dry_run {
         mode.authorize_write()?;
     }
@@ -513,7 +602,7 @@ pub fn run<T: clap::Args + Default + serde::Serialize + serde::de::DeserializeOw
         Settings::default()
     };
     let cli = new.settings;
-    let repo = Repo::discover(&cfg.git);
+    let mut repo = Repo::discover(&cfg.git);
     if !new.dry_run {
         api.use_personal_presets()?;
     }
@@ -524,8 +613,22 @@ pub fn run<T: clap::Args + Default + serde::Serialize + serde::de::DeserializeOw
             ("experiment", file.engine.as_deref()),
             ("CLI", cli.engine.as_deref()),
         ],
+        &mut warnings,
     );
-    let name = engine_name(mode, &catalog, &repo, explicit.as_deref())?;
+    if screen.is_none() {
+        for w in warnings.drain(..) {
+            warn(&w);
+        }
+    }
+    let name = if let Some(s) = screen.as_deref_mut() {
+        let Some(chosen) = manager::pick_engine(s, api, &catalog, &repo, profile)? else {
+            return Ok(None);
+        };
+        s.progress(&format!("Loading {chosen}…"))?;
+        chosen
+    } else {
+        engine_name(mode, &catalog, &repo, explicit.as_deref())?
+    };
     let mut engine = api.engine(&name, kind)?;
     let rule = cfg.engines.get(&name);
     let (global, server_preset, engine_preset) = match kind {
@@ -549,7 +652,13 @@ pub fn run<T: clap::Args + Default + serde::Serialize + serde::de::DeserializeOw
             ("experiment", file.preset.as_deref()),
             ("CLI", cli.preset.as_deref()),
         ],
+        &mut warnings,
     );
+    if screen.is_none() {
+        for w in warnings.drain(..) {
+            warn(&w);
+        }
+    }
     // Public presets don't need a login. User-owned ones require a Django
     // session, so only authenticate a preview if the public list is insufficient.
     if new.dry_run
@@ -568,28 +677,51 @@ pub fn run<T: clap::Args + Default + serde::Serialize + serde::de::DeserializeOw
     let mut preset = match selection {
         Some(p) => select_name("preset", &names, &p)?,
         None if kind == Kind::DataGen => "default".into(),
+        None if let Some(s) = screen.as_deref_mut() => {
+            let Some(p) = s.choose("Select SPRT preset", &sprt_names(&engine)?, "")? else {
+                return Ok(None);
+            };
+            p
+        }
         None if mode.interactive => ui::pick(mode, "Select SPRT preset", &sprt_names(&engine)?)?,
         None => bail!("Missing preset. Use --preset NAME or set default_preset"),
     };
     if kind == Kind::Test {
         fields::validate_mode(&fields::preset(kind, &engine.presets[&preset])?)?;
     }
+    let base = rule
+        .filter(|_| kind == Kind::Test)
+        .and_then(|r| r.base.as_deref());
+    if screen.is_some() && !repo.matches(&name, &engine.source) {
+        let preset_base = ["default", &preset].iter().any(|p| {
+            engine
+                .presets
+                .get(*p)
+                .is_some_and(|s| s.contains_key("base_branch"))
+        });
+        let branch = if kind == Kind::Test && !engine.private && base.is_none() && !preset_base {
+            crate::api::github_default_branch(&engine.source)
+        } else {
+            None
+        };
+        repo = Repo::for_server(branch);
+    }
     let inputs = Inputs {
         kind,
+        warnings,
         repo: &repo,
         engine_name: &name,
         engine: &engine,
         nets: &api.networks(&name)?,
         catalog: &catalog,
-        base: rule
-            .filter(|_| kind == Kind::Test)
-            .and_then(|r| r.base.as_deref()),
+        base,
         cli: fields::settings(&cli)?,
         file: fields::settings(&file)?,
     };
     let initial = inputs.resolve(&preset, &Fields::new())?;
     let mut edits = Fields::new();
     if kind == Kind::Test
+        && !repo.remote_only
         && cfg.git.detect_base
         && inputs.base.is_none()
         && !inputs.file.contains_key("base_branch")
@@ -601,10 +733,16 @@ pub fn run<T: clap::Args + Default + serde::Serialize + serde::de::DeserializeOw
             if mode.interactive {
                 let mut choices = vec![base.clone()];
                 choices.extend(alternatives);
-                edits.insert(
-                    "base_branch".into(),
-                    ui::pick(mode, "Possible stacked branches · choose base", &choices)?,
-                );
+                let title = "Possible stacked branches · choose base";
+                let selected = if let Some(s) = screen.as_deref_mut() {
+                    let Some(selected) = s.choose(title, &choices, base)? else {
+                        return Ok(None);
+                    };
+                    selected
+                } else {
+                    ui::pick(mode, title, &choices)?
+                };
+                edits.insert("base_branch".into(), selected);
             } else {
                 warn(&format!(
                     "Possible intermediate base(s): {}. Keeping '{base}'. Override with --base",
@@ -614,44 +752,74 @@ pub fn run<T: clap::Args + Default + serde::Serialize + serde::de::DeserializeOw
         }
     }
     let draft = if mode.interactive {
-        let Some(d) = review(&inputs, server, mode, &mut preset, &mut edits, new.dry_run)? else {
-            println!("Cancelled.");
-            return Ok(());
+        let mut show = |s: &mut Screen| {
+            review(
+                s,
+                &inputs,
+                server,
+                mode,
+                &mut preset,
+                &mut edits,
+                new.dry_run,
+            )
+        };
+        let reviewed = match screen.as_deref_mut() {
+            Some(s) => show(s)?,
+            None => show(&mut Screen::open(mode)?)?,
+        };
+        let Some(d) = reviewed else {
+            if screen.is_none() {
+                println!("Cancelled.");
+            }
+            return Ok(None);
         };
         d
     } else {
         initial
     };
-    for w in &draft.warnings {
-        warn(w);
-    }
-    if new.dry_run {
-        draft.print(server, &preset);
+    if screen.is_none() {
+        for w in &draft.warnings {
+            warn(w);
+        }
+        if new.dry_run {
+            draft.print(server, &preset);
+        }
     }
     let form = draft.payload(&inputs, mode, new.dry_run)?;
     if new.dry_run {
-        return Ok(());
+        return Ok(None);
     }
-    if (draft.dev.unpublished || draft.base.unpublished)
-        && !ui::confirm(
-            "Revision may be unpushed. Request its exact commit from OpenBench anyway?",
-        )?
-    {
-        println!("Cancelled.");
-        return Ok(());
+    if draft.dev.unpublished || draft.base.unpublished {
+        let question = "Revision may be unpushed. Request its exact commit from OpenBench anyway?";
+        if let Some(s) = screen.as_deref_mut() {
+            if !s.confirm_yes("Check revision", &[question.into()])? {
+                return Ok(None);
+            }
+        } else if !ui::confirm(question)? {
+            println!("Cancelled.");
+            return Ok(None);
+        }
+    }
+    if let Some(s) = screen.as_deref_mut() {
+        s.progress(&format!("Submitting to {server}…"))?;
     }
     api.require_login()?;
     api.create(kind, &form)?;
-    let label = if kind == Kind::Test {
-        "SPRT test"
-    } else {
-        "DataGen"
-    };
-    println!(
-        "Submitted {label} on {server} for {} ({} vs {}).",
-        plain(&name),
-        plain(&form["dev_branch"]),
-        plain(&form["base_branch"])
-    );
-    Ok(())
+    if screen.is_none() {
+        let label = if kind == Kind::Test {
+            "SPRT test"
+        } else {
+            "DataGen"
+        };
+        println!(
+            "Submitted {label} on {server} for {} ({} vs {}).",
+            plain(&name),
+            plain(&form["dev_branch"]),
+            plain(&form["base_branch"])
+        );
+    }
+    Ok(Some(Submission {
+        engine: name,
+        dev: draft.values["dev_branch"].clone(),
+    }))
 }

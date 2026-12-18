@@ -10,7 +10,7 @@ mod status;
 mod ui;
 
 use anyhow::{Result, ensure};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use cli::{Cli, Command, DataGenCommand, Kind};
 use config::{Color, Config};
 use std::{
@@ -45,7 +45,7 @@ fn plain(text: &str) -> String {
 
 fn run() -> Result<()> {
     let args = Cli::parse();
-    if matches!(args.command, Command::Config { path: true }) {
+    if matches!(args.command, Some(Command::Config { path: true })) {
         println!("{}", config::path()?.display());
         return Ok(());
     }
@@ -60,7 +60,14 @@ fn run() -> Result<()> {
             && cfg.display.color == Color::Auto
             && env::var_os("NO_COLOR").is_none(),
     };
-    match args.command {
+    let Some(command) = args.command else {
+        if !mode.interactive {
+            Cli::command().error(clap::error::ErrorKind::MissingSubcommand,
+                "An interactive terminal is required to open the manager. Specify a command or use --help").exit();
+        }
+        return status::manager::run(cfg, mode, args.server);
+    };
+    match command {
         Command::Shashin => shashin::print(mode.color),
         Command::Server(cmd) => server::run(cmd, &mut cfg, mode),
         Command::Config { .. } => ui::configure(&mut cfg, mode),
@@ -84,9 +91,9 @@ fn run() -> Result<()> {
                 | Command::Datagen(DataGenCommand::Presets { engine, name }) => {
                     create::presets(&mut api, &cfg, mode, kind, engine, name)
                 }
-                Command::New(new) => create::run(&mut api, &cfg, name, profile, mode, kind, *new),
+                Command::New(new) => create::run(&mut api, &cfg, name, mode, kind, *new),
                 Command::Datagen(DataGenCommand::New(new)) => {
-                    create::run(&mut api, &cfg, name, profile, mode, kind, *new)
+                    create::run(&mut api, &cfg, name, mode, kind, *new)
                 }
                 Command::Status(options) | Command::Datagen(DataGenCommand::Status(options)) => {
                     status::run(

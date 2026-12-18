@@ -7,6 +7,9 @@ use std::{
 };
 
 const LIMIT: usize = 120;
+// At 10s per poll this is nearly four days of full-resolution data and
+// about 3 MiB per busy job. Keep recent readings exact when compacting.
+const SESSION_LIMIT: usize = 32_768;
 const DATAGEN_HALF_LIFE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
@@ -23,6 +26,7 @@ pub(super) struct Sample {
 pub(super) struct History {
     pub points: VecDeque<Sample>,
     last_progress: Option<Instant>,
+    session: bool,
 }
 
 pub(super) fn observe_rows(
@@ -45,7 +49,14 @@ impl Sample {
 }
 
 impl History {
-    fn observe_row(&mut self, row: &Summary, at: Instant) {
+    pub fn session() -> Self {
+        Self {
+            session: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn observe_row(&mut self, row: &Summary, at: Instant) {
         if let Some(games) = row.games {
             self.record(
                 at,
@@ -82,7 +93,14 @@ impl History {
             // A server-side restart invalidates both the rate and the old graph.
             self.points.clear();
         }
-        if self.points.len() == LIMIT {
+        if self.session && self.points.len() == SESSION_LIMIT {
+            let mut index = 0;
+            self.points.retain(|_| {
+                let keep = index >= SESSION_LIMIT / 2 || index % 2 == 0;
+                index += 1;
+                keep
+            });
+        } else if !self.session && self.points.len() == LIMIT {
             self.points.pop_front();
         }
         // Average over the most recent 30 seconds, or one polling interval
@@ -90,7 +108,9 @@ impl History {
         let mut rate = self
             .points
             .iter()
-            .find(|p| at.duration_since(p.at).as_secs_f64() <= 30.0)
+            .rev()
+            .take_while(|p| at.duration_since(p.at) <= Duration::from_secs(30))
+            .last()
             .or_else(|| self.points.back())
             .and_then(|p| {
                 let elapsed = at.duration_since(p.at).as_secs_f64();
@@ -205,6 +225,34 @@ mod tests {
             h.record(at(200), "DATAGEN", 21, None, None, [0; 3]);
             assert_eq!(h.rate(), Some(2.));
         }
+    }
+
+    #[test]
+    fn long_sessions_keep_the_first_point_and_recent_samples_exact() {
+        let mut h = History::session();
+        let start = Instant::now();
+        for n in 0..=SESSION_LIMIT as u64 {
+            h.record(
+                start + Duration::from_secs(10 * n),
+                "SPRT",
+                10 * n,
+                None,
+                None,
+                [0; 3],
+            );
+        }
+        assert_eq!(h.points.front().unwrap().at, start);
+        assert!(h.points.len() < SESSION_LIMIT && h.points.len() > SESSION_LIMIT / 2);
+        assert_eq!(h.added(), Some(10));
+        assert_eq!(h.rate(), Some(1.));
+        assert!(
+            h.points
+                .iter()
+                .rev()
+                .take(1000)
+                .enumerate()
+                .all(|(n, p)| p.games == (SESSION_LIMIT - n) as u64 * 10)
+        );
     }
 
     #[test]

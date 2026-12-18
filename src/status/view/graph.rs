@@ -23,10 +23,15 @@ pub(super) fn draw(
     frame: &mut Frame<'_>,
     area: Rect,
     history: &History,
-    graph: Graph,
+    chart: Chart,
     bounds: Option<(f64, f64)>,
 ) {
-    let area = panel(frame, area, graph.title());
+    let graph = chart.graph;
+    let mut heading = graph.title();
+    if let Some(window) = chart.window {
+        heading += format!(" {} ", window.label()).fg(LAVENDER);
+    }
+    let area = panel(frame, area, heading);
     if area.height < 3 || area.width < 18 {
         return;
     }
@@ -34,7 +39,13 @@ pub(super) fn draw(
         return;
     };
     let mut data = [Vec::new(), Vec::new(), Vec::new()];
-    for p in &history.points {
+    let points = &history.points;
+    let first = points.partition_point(|p| {
+        chart
+            .window
+            .is_some_and(|w| !w.includes(last.at.duration_since(p.at)))
+    });
+    for p in points.range(first..) {
         let x = -last.at.duration_since(p.at).as_secs_f64();
         let y = match graph {
             Graph::Llr => p.llr,

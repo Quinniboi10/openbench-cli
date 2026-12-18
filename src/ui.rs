@@ -15,7 +15,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::{
     io::{self, Stdout},
@@ -85,6 +85,69 @@ impl Screen {
         terminal::enable_raw_mode()?;
         execute!(io::stdout(), EnterAlternateScreen)?;
         Ok(screen)
+    }
+
+    pub fn set_color(&mut self, color: bool) {
+        self.color = color;
+    }
+
+    pub fn progress(&mut self, label: &str) -> Result<()> {
+        self.terminal.draw(|frame| {
+            let area = frame.area();
+            let line = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
+            frame.render_widget(
+                Paragraph::new(plain(label))
+                    .centered()
+                    .style(style(self.color, BLUE)),
+                line,
+            );
+        })?;
+        Ok(())
+    }
+
+    /// Explicit typed confirmation for actions that cannot be undone.
+    pub fn confirm_yes(&mut self, title: &str, lines: &[String]) -> Result<bool> {
+        let mut answer = String::new();
+        loop {
+            self.terminal.draw(|frame| {
+                let area = frame.area();
+                let width = area.width.min(68);
+                let height = area.height.min(lines.len() as u16 + 7);
+                let rect = Rect::new(
+                    area.x + (area.width - width) / 2,
+                    area.y + (area.height - height) / 2,
+                    width,
+                    height,
+                );
+                let block = Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(style(self.color, YELLOW))
+                    .title(format!(" {} ", plain(title)));
+                let mut text: Vec<Line> = lines
+                    .iter()
+                    .map(|s| Line::from(format!("  {}", plain(s))))
+                    .collect();
+                text.push(Line::default());
+                text.push(Line::from(vec![
+                    Span::raw("  Type yes to confirm   "),
+                    Span::styled(format!("{answer}▏"), style(self.color, YELLOW)),
+                ]));
+                text.push(Line::default());
+                text.push(
+                    Line::from("  Enter Confirm    Esc Cancel").style(style(self.color, BLUE)),
+                );
+                frame.render_widget(Paragraph::new(text).block(block), rect);
+            })?;
+            match key()?.code {
+                KeyCode::Esc => return Ok(false),
+                KeyCode::Enter => return Ok(answer == "yes"),
+                KeyCode::Backspace => {
+                    answer.pop();
+                }
+                KeyCode::Char(c) if !c.is_control() && answer.len() < 16 => answer.push(c),
+                _ => (),
+            }
+        }
     }
 
     /// A menu returns an original row index even when filtered.
@@ -198,6 +261,14 @@ impl Screen {
     }
 
     pub fn edit(&mut self, title: &str, value: &str) -> Result<Option<String>> {
+        self.input(title, value, false)
+    }
+
+    pub fn password(&mut self) -> Result<Option<String>> {
+        self.input("OpenBench password", "", true)
+    }
+
+    fn input(&mut self, title: &str, value: &str, secret: bool) -> Result<Option<String>> {
         let accent = style(self.color, BLUE);
         let mut chars: Vec<_> = value.chars().collect();
         let mut pos = chars.len();
@@ -208,6 +279,13 @@ impl Screen {
                     Paragraph::new(format!("  OpenBench   /   {}", plain(title))).style(accent),
                     top,
                 );
+                let masked;
+                let chars = if secret {
+                    masked = vec!['•'; chars.len()];
+                    &masked
+                } else {
+                    &chars
+                };
                 let width = usize::from(mid.width.saturating_sub(6));
                 let start = pos.saturating_sub(width);
                 let line = Line::from(vec![
@@ -283,7 +361,13 @@ fn optional(screen: &mut Screen, key: &str, field: &mut Option<String>) -> Resul
 }
 
 pub fn configure(cfg: &mut Config, mode: Mode) -> Result<()> {
-    let mut screen = Screen::open(mode)?;
+    if preferences(cfg, &mut Screen::open(mode)?)? {
+        println!("Saved {}", config::path()?.display());
+    }
+    Ok(())
+}
+
+pub fn preferences(cfg: &mut Config, screen: &mut Screen) -> Result<bool> {
     let mut pos = 0;
     let mut title = "Configuration".to_owned();
     loop {
@@ -334,7 +418,7 @@ pub fn configure(cfg: &mut Config, mode: Mode) -> Result<()> {
             rows[0].1 = "Run openbench server add NAME URL".into();
         }
         let Some(i) = screen.menu(&title, &rows, pos, false)? else {
-            return Ok(());
+            return Ok(false);
         };
         pos = i;
         title = "Configuration".into();
@@ -355,7 +439,7 @@ pub fn configure(cfg: &mut Config, mode: Mode) -> Result<()> {
                     } else {
                         let server = cfg.servers.get_mut(&name).unwrap();
                         optional(
-                            &mut screen,
+                            screen,
                             if i == 7 {
                                 "Server preset"
                             } else {
@@ -370,7 +454,7 @@ pub fn configure(cfg: &mut Config, mode: Mode) -> Result<()> {
                     }
                 }
             }
-            1 => optional(&mut screen, "Default preset", &mut cfg.default_preset)?,
+            1 => optional(screen, "Default preset", &mut cfg.default_preset)?,
             2 => cfg.headless = !cfg.headless,
             3 => {
                 if let Some(name) = screen.edit("Git remote", &cfg.git.remote)? {
@@ -407,27 +491,21 @@ pub fn configure(cfg: &mut Config, mode: Mode) -> Result<()> {
                 {
                     let rule = cfg.engines.entry(name).or_default();
                     if i == 8 {
-                        optional(&mut screen, "Engine preset", &mut rule.default_preset)?;
-                        optional(&mut screen, "Base branch", &mut rule.base)?;
+                        optional(screen, "Engine preset", &mut rule.default_preset)?;
+                        optional(screen, "Base branch", &mut rule.base)?;
                     } else {
                         optional(
-                            &mut screen,
+                            screen,
                             "Engine DataGen preset",
                             &mut rule.default_datagen_preset,
                         )?;
                     }
                 }
             }
-            9 => optional(
-                &mut screen,
-                "DataGen preset",
-                &mut cfg.default_datagen_preset,
-            )?,
+            9 => optional(screen, "DataGen preset", &mut cfg.default_datagen_preset)?,
             _ => {
                 cfg.save()?;
-                drop(screen);
-                println!("Saved {}", config::path()?.display());
-                return Ok(());
+                return Ok(true);
             }
         }
     }

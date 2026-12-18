@@ -1,4 +1,5 @@
 mod history;
+pub(crate) mod manager;
 mod view;
 mod watch;
 mod workers;
@@ -428,6 +429,14 @@ fn table(name: &str, kind: Kind, tests: &[Summary]) -> Vec<Line<'static>> {
 }
 
 impl Summary {
+    fn kind(&self) -> Kind {
+        if self.test_mode == "DATAGEN" {
+            Kind::DataGen
+        } else {
+            Kind::Test
+        }
+    }
+
     fn progress(&self) -> String {
         self.games.zip(self.max_games).map_or_else(
             || "—".into(),
@@ -672,13 +681,18 @@ pub fn run(
     }
 }
 
-pub fn stop(api: &mut Api, name: &str, mode: Mode, kind: Kind, id: u64) -> Result<()> {
-    mode.authorize_write()?;
+fn stoppable(api: &mut Api, kind: Kind, id: u64) -> Result<Test> {
     let test = read_test(api, kind, id, None)?;
     ensure!(
         !test.deleted && !test.finished,
         "Workload #{id} is already finished or deleted"
     );
+    Ok(test)
+}
+
+pub fn stop(api: &mut Api, name: &str, mode: Mode, kind: Kind, id: u64) -> Result<()> {
+    mode.authorize_write()?;
+    let test = stoppable(api, kind, id)?;
     if mode.interactive
         && !ui::confirm(&format!(
             "Stop {name} #{id} ({} {}) and keep its results?",
