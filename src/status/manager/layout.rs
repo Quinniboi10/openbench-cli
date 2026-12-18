@@ -75,7 +75,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, b: &Board, counts: [usize;
         y += if expanded { 2 } else { 1 };
     }
     if area.height > y + 2 {
-        let hint = if b.nav { " → Queue" } else { " ← Menu" };
+        let hint = if b.nav { " → Page" } else { " ← Sidebar" };
         frame.render_widget(Line::from(hint.fg(ui::BLUE)), row(rail, area.height - 1));
     }
     Rect::new(

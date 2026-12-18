@@ -10,8 +10,9 @@ Requires stable Rust, Git, and a C compiler.
 cargo install --locked --git https://github.com/Quinniboi10/openbench-cli.git
 ```
 
-Run **`openbench`**. Add your server and sign in. Use `Tab` to switch
-pages, `Enter` to inspect, `n` to create, `?` for help and `q` to quit.
+Run **`openbench`**. Add your server and sign in.
+
+`←` Sidebar · `↑` `↓` Move · `Enter` Open · `n` New · `?` Help · `q` Quit
 
 ## Test a branch
 

@@ -14,8 +14,9 @@ updating, including while you inspect one workload or edit a form.
 
 | Key | Action |
 | --- | --- |
-| Tab / Shift+Tab | Switch between Tests, DataGen, Presets, Servers and Settings |
-| ↑ / ↓ or `k` / `j` | Select a row. Go above the first row to focus navigation |
+| ← / → | Focus the sidebar or return to the selected page |
+| ↑ / ↓ or `k` / `j` | Choose a page in the sidebar or a row on the page. Moving above the first row focuses the sidebar |
+| Tab / Shift+Tab | Cycle through Tests, DataGen, Presets, Servers and Settings |
 | Enter / Esc | Open or go back |
 | `s` / `m` | Choose a server or All servers / toggle your workloads |
 | `n` / `p` | Create or preview on the current workload page |

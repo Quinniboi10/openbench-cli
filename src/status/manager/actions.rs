@@ -202,8 +202,9 @@ impl App {
                     title: "Keyboard shortcuts".into(),
                     tone: ui::BLUE,
                     lines: vec![
+                        "← / →             Focus sidebar / return to page".into(),
+                        "↑ ↓ / k j         Select a page or row".into(),
                         "Tab / Shift+Tab   Switch pages".into(),
-                        "↑ ↓ / j k         Select a row".into(),
                         "Enter / Esc       Inspect or go back".into(),
                         "s / m             Server filter / mine".into(),
                         "n / p             New / dry run".into(),

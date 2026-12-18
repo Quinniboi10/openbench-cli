@@ -404,6 +404,23 @@ fn manager_never_transfers_the_startup_password_to_a_replacement_profile() {
 }
 
 #[test]
+fn manager_sidebar_arrows_open_the_datagen_queue() {
+    let lab = Lab::new();
+    let log = terminal(
+        &lab,
+        &[],
+        &[
+            ("Chaos", b"\x1b[D"),
+            ("Move", b"\x1b[B"),
+            ("60.0%", b"\x1b[C\r"),
+            ("Games per hour", b"q"),
+        ],
+    );
+    assert!(log.contains("Sidebar"));
+    assert!(lab.writes().is_empty());
+}
+
+#[test]
 fn manager_polls_both_kinds_and_filtered_servers_with_overlapping_ids() {
     let lab = Lab::new();
     let second = Lab::new();

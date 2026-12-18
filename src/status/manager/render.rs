@@ -75,7 +75,7 @@ fn footer(b: &Board, servers: &Snapshot<'_>, width: usize) -> Line<'static> {
         }
         keys
     } else if b.nav {
-        vec![("Tab", "Navigate"), ("Enter", "Open"), ("s", "Server")]
+        vec![("↑↓", "Move"), ("Enter", "Open"), ("s", "Server")]
     } else {
         match b.page {
             Page::Tests | Page::DataGen => {
