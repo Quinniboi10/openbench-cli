@@ -331,13 +331,25 @@ pub(super) fn draw(
         let content = layout::draw(frame, body, b, [tests.len(), datagens.len()]);
         if let Some(kind) = b.page.kind() {
             let entries = if kind == Kind::Test { tests } else { datagens };
+            let visible = || {
+                servers
+                    .iter()
+                    .filter(|(name, _)| b.filter.as_deref().is_none_or(|s| s == **name))
+            };
+            let unavailable = if servers.is_empty() {
+                Some("Add a server on the Servers page.")
+            } else if visible().any(|(_, s)| s.updated.is_none() && s.error.is_none()) {
+                Some("Connecting to OpenBench…")
+            } else if visible().any(|(_, s)| s.updated.is_none()) {
+                Some("Queue unavailable · See Servers")
+            } else {
+                None
+            };
             if entries.is_empty()
-                && servers
-                    .values()
-                    .any(|s| s.updated.is_none() && s.error.is_none())
+                && let Some(label) = unavailable
             {
                 frame.render_widget(
-                    Line::from("Connecting to OpenBench…".fg(MUTED)).centered(),
+                    Line::from(label.fg(MUTED)).centered(),
                     row(content, content.height / 2),
                 );
             } else {

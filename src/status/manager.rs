@@ -510,7 +510,7 @@ pub(crate) fn run(cfg: Config, mode: Mode, filter: Option<String>) -> Result<()>
     }
     if app.feeds.is_empty() {
         app.board.choose_page(Page::Servers);
-        match app.handle(&mut screen, Action::Server(None)) {
+        match app.setup(&mut screen, None, true) {
             Ok(()) if app.feeds.is_empty() => return Ok(()),
             Ok(()) => app.board.choose_page(Page::Tests),
             Err(e) => app.board.error(e),

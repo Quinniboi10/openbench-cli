@@ -87,13 +87,20 @@ impl App {
                 _ => return Ok(()),
             }
         }
-        if let Some(name) = server::setup(
-            screen,
-            &mut self.cfg,
-            name.as_deref(),
-            self.env_profile.as_deref(),
-        )? {
-            if self.feeds.is_empty() {
+        // Removing the original profile must never transfer its environment
+        // password to a new server, even if the new profile reuses the name.
+        let use_env = name.is_some() && name == self.env_profile;
+        self.setup(screen, name.as_deref(), use_env)
+    }
+
+    pub(super) fn setup(
+        &mut self,
+        screen: &mut Screen,
+        existing: Option<&str>,
+        use_env: bool,
+    ) -> Result<()> {
+        if let Some(name) = server::setup(screen, &mut self.cfg, existing, use_env)? {
+            if use_env {
                 self.env_profile = Some(name.clone());
             }
             self.connect(&name);

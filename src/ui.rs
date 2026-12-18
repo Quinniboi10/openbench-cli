@@ -108,11 +108,23 @@ impl Screen {
     /// Explicit typed confirmation for actions that cannot be undone.
     pub fn confirm_yes(&mut self, title: &str, lines: &[String]) -> Result<bool> {
         let mut answer = String::new();
+        let mut offset = 0u16;
+        let text: Vec<_> = lines
+            .iter()
+            .map(|s| Line::from(format!("  {}", plain(s))))
+            .collect();
         loop {
             self.terminal.draw(|frame| {
                 let area = frame.area();
-                let width = area.width.min(68);
-                let height = area.height.min(lines.len() as u16 + 7);
+                let width = area.width.min(92);
+                let cols = usize::from(width.saturating_sub(2)).max(1);
+                let rows = text
+                    .iter()
+                    .map(|l| l.width().div_ceil(cols).max(1))
+                    .sum::<usize>();
+                let height = area
+                    .height
+                    .min((rows + 7).min(usize::from(u16::MAX)) as u16);
                 let rect = Rect::new(
                     area.x + (area.width - width) / 2,
                     area.y + (area.height - height) / 2,
@@ -123,24 +135,45 @@ impl Screen {
                     .border_type(BorderType::Rounded)
                     .border_style(style(self.color, YELLOW))
                     .title(format!(" {} ", plain(title)));
-                let mut text: Vec<Line> = lines
-                    .iter()
-                    .map(|s| Line::from(format!("  {}", plain(s))))
-                    .collect();
-                text.push(Line::default());
-                text.push(Line::from(vec![
-                    Span::raw("  Type yes to confirm   "),
-                    Span::styled(format!("{answer}▏"), style(self.color, YELLOW)),
-                ]));
-                text.push(Line::default());
-                text.push(
-                    Line::from("  Enter Confirm    Esc Cancel").style(style(self.color, BLUE)),
+                let body = block.inner(rect);
+                frame.render_widget(block, rect);
+                let [info, prompt, hint] = Layout::vertical([
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                ])
+                .areas(body);
+                offset = offset.min(rows.saturating_sub(info.height as usize) as u16);
+                frame.render_widget(
+                    Paragraph::new(text.clone())
+                        .wrap(Wrap { trim: false })
+                        .scroll((offset, 0)),
+                    info,
                 );
-                frame.render_widget(Paragraph::new(text).block(block), rect);
+                let label = if cols < 42 {
+                    " Type yes   "
+                } else {
+                    "  Type yes to confirm   "
+                };
+                frame.render_widget(
+                    Line::from(vec![
+                        Span::raw(label),
+                        Span::styled(format!("{answer}▏"), style(self.color, YELLOW)),
+                    ]),
+                    prompt,
+                );
+                let keys = if rows > info.height as usize {
+                    " ↑↓ Scroll   Esc Cancel"
+                } else {
+                    "  Enter Confirm   Esc Cancel"
+                };
+                frame.render_widget(Line::from(keys).style(style(self.color, BLUE)), hint);
             })?;
             match key()?.code {
                 KeyCode::Esc => return Ok(false),
                 KeyCode::Enter => return Ok(answer == "yes"),
+                KeyCode::Up => offset = offset.saturating_sub(1),
+                KeyCode::Down => offset = offset.saturating_add(1),
                 KeyCode::Backspace => {
                     answer.pop();
                 }
