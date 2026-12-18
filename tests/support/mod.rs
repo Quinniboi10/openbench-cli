@@ -16,6 +16,7 @@ pub struct State {
     pub requests: Vec<String>,
     pub forms: Vec<Form>,
     pub login_fails: bool,
+    pub login_unavailable: bool,
     pub index: Option<&'static str>,
     pub invalid_catalog: bool,
     pub index_failures: usize,
@@ -78,6 +79,11 @@ fn serve(mut req: Request, state: &mut State, secret: &str) {
         ("GET", "/login/") => {
             headers.push(("Set-Cookie", "csrftoken=initial; Path=/"));
             "<form><input name='csrfmiddlewaretoken' value='token'></form>".into()
+        }
+        ("POST", "/login/") if state.login_unavailable => {
+            state.login_unavailable = false;
+            status = 503;
+            String::new()
         }
         ("POST", "/login/") => {
             let valid = form.get("username").is_some_and(|u| u == "chessplayer")

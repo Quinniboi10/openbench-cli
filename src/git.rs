@@ -26,6 +26,14 @@ fn git(args: &[&str]) -> Option<String> {
     })
 }
 
+pub fn valid_revision(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains(['?', '#', '\\', ':'])
+        && !name.contains("..")
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 fn sha(rev: &str) -> Option<String> {
     git(&[
         "rev-parse",
@@ -204,14 +212,7 @@ impl Repo {
     }
 
     pub fn revision(&self, name: &str, is_dev: bool) -> Result<Revision> {
-        ensure!(
-            !name.is_empty()
-                && !name.starts_with('-')
-                && !name.contains(['?', '#', '\\', ':'])
-                && !name.contains("..")
-                && !name.chars().any(|c| c.is_control() || c.is_whitespace()),
-            "Invalid Git branch or revision"
-        );
+        ensure!(valid_revision(name), "Invalid Git branch or revision");
         if self.remote_only {
             return Ok(Revision::default());
         }

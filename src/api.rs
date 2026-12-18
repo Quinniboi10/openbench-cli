@@ -249,6 +249,12 @@ impl Api {
         if self.redirects_to(&response, "login/") || response.status().as_u16() == 401 {
             bail!("OpenBench login failed. Check the username and password");
         }
+        // Preserve the status so a temporary outage during private-server
+        // polling can recover without prompting for new credentials.
+        if response.status().is_server_error() || response.status().is_client_error() {
+            return Err(HttpStatus(response.status()))
+                .context("Login was not confirmed by OpenBench");
+        }
         ensure!(
             self.redirects_to(&response, "index/") && self.cookie("sessionid").is_some(),
             "Login was not confirmed by OpenBench (HTTP {})",
@@ -580,6 +586,34 @@ pub fn github_default_branch(source: &str) -> Option<String> {
         .build()
         .ok()?;
     let result = json(client.get(url).send().ok()?).ok()?;
-    let branch = result["default_branch"].as_str()?;
-    (!branch.is_empty() && !branch.chars().any(char::is_control)).then(|| branch.to_owned())
+    default_branch(&result)
+}
+
+fn default_branch(metadata: &Value) -> Option<String> {
+    let branch = metadata["default_branch"].as_str()?;
+    crate::git::valid_revision(branch).then(|| branch.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn repository_metadata_preserves_custom_defaults_and_allows_manual_fallback() {
+        for name in ["trunk", "master", "release/stable"] {
+            assert_eq!(
+                default_branch(&json!({"default_branch":name})).as_deref(),
+                Some(name)
+            );
+        }
+        for value in [
+            json!({}),
+            json!({"default_branch":""}),
+            json!({"default_branch":"invalid rev"}),
+            json!({"default_branch":null}),
+        ] {
+            assert!(default_branch(&value).is_none());
+        }
+    }
 }

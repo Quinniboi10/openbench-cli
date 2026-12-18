@@ -412,6 +412,19 @@ impl Draft {
     }
 }
 
+fn edit_branch(screen: &mut Screen, label: &str, current: &str) -> Result<Option<String>> {
+    let mut value = current.to_owned();
+    let mut title = label.to_owned();
+    while let Some(input) = screen.edit(&title, &value)? {
+        if input.is_empty() || crate::git::valid_revision(&input) {
+            return Ok(Some(input));
+        }
+        title = format!("{label} · Invalid Git branch or revision");
+        value = input;
+    }
+    Ok(None)
+}
+
 fn review(
     screen: &mut Screen,
     inputs: &Inputs,
@@ -488,7 +501,7 @@ fn review(
             "action" if validation.is_ok() => return Ok(Some(draft)),
             "action" if missing_rev.is_some() => {
                 let (key, label) = missing_rev.unwrap();
-                if let Some(value) = screen.edit(label, "")? {
+                if let Some(value) = edit_branch(screen, label, "")? {
                     edits.insert(key.into(), value);
                 }
                 continue;
@@ -514,6 +527,7 @@ fn review(
                 }
                 continue;
             }
+            "dev_branch" | "base_branch" => edit_branch(screen, label, &draft.values[*key])?,
             "dev_network" | "base_network" => {
                 let mut names = vec!["(none)".to_owned()];
                 names.extend(inputs.nets.networks.iter().map(|n| n.name.clone()));

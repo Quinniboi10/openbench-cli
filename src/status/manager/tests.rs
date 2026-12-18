@@ -308,3 +308,22 @@ fn post_submit_selection_ignores_existing_jobs_and_identical_ids_on_other_server
         }
     );
 }
+
+#[test]
+fn no_profiles_offline_and_empty_queues_have_distinct_messages() {
+    let now = Instant::now();
+    let mut b = Board::new(None);
+    let data = Mutex::new(active());
+    let mut snapshot = BTreeMap::new();
+    assert!(render(&mut b, &snapshot, now, 80, 24).contains("Add a server"));
+    snapshot.insert("lab", data.lock().unwrap());
+    assert!(render(&mut b, &snapshot, now, 80, 24).contains("Connecting to"));
+    snapshot
+        .get_mut("lab")
+        .unwrap()
+        .failed(&anyhow::anyhow!("offline"));
+    let error = render(&mut b, &snapshot, now, 80, 24);
+    assert!(error.contains("Queue unavailable") && !error.contains("No running"));
+    snapshot.get_mut("lab").unwrap().observe(Vec::new(), now);
+    assert!(render(&mut b, &snapshot, now, 80, 24).contains("No running"));
+}

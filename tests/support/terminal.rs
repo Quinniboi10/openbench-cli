@@ -378,6 +378,32 @@ fn manager_setup_verifies_the_profile_and_leaves_the_terminal_clean() {
 }
 
 #[test]
+fn manager_never_transfers_the_startup_password_to_a_replacement_profile() {
+    let lab = Lab::new();
+    let other = Lab::new();
+    let url = format!("{}\r", other.url);
+    terminal(
+        &lab,
+        &[],
+        &[
+            ("Chaos", b"\t\t\t"),
+            ("Manage", b"\r"),
+            ("Reconnect", b"\x1b[F\r"),
+            ("confirm", b"yes\r"),
+            ("Removed", b"n"),
+            ("Name", b"lab\r"),
+            ("URL", url.as_bytes()),
+            ("username", b"chessplayer\r"),
+            ("password", b"\x1b"),
+            ("Manage", b"q"),
+        ],
+    );
+    let config = fs::read_to_string(&lab.config).unwrap();
+    assert!(!config.contains("[servers.lab]"));
+    assert_eq!(other.state.lock().unwrap().requests, ["GET /api/config/"]);
+}
+
+#[test]
 fn manager_polls_both_kinds_and_filtered_servers_with_overlapping_ids() {
     let lab = Lab::new();
     let second = Lab::new();
@@ -436,7 +462,8 @@ fn manager_creation_and_preview_reuse_validation_and_isolate_repositories() {
             ("Select", b"\r"),
             ("checkout", b"chaos\r"),
             ("development", b"\r"),
-            ("Clear", b"patch\r"),
+            ("Clear", b"bad branch\r"),
+            ("Invalid", b"\x15patch\r"),
             ("Submit", b"\x1b[H\r"),
             ("Submitted", b"q"),
         ],
@@ -486,11 +513,82 @@ fn manager_stopping_needs_typed_confirmation_and_never_deletes() {
 }
 
 #[test]
+fn manager_rechecks_a_datagen_that_finishes_during_stop_confirmation() {
+    let lab = Lab::new();
+    let log = drive(
+        &lab,
+        &[],
+        &[
+            ("Chaos", b"\t"),
+            ("60.0%", b"\r"),
+            ("Games per hour", b"x"),
+            ("confirm", b"yes\r"),
+            ("Dismiss", b"q"),
+        ],
+        false,
+        |step| {
+            if step == 3 {
+                lab.state.lock().unwrap().finish_datagen = Some(1);
+            }
+        },
+    );
+    // The terminal may move the cursor over the space between the words.
+    assert!(log.contains("already") && log.contains("finished"));
+    assert!(
+        lab.state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|s| *s == "GET /api/workload/4/info/")
+            .count()
+            >= 2
+    );
+    assert!(lab.writes().is_empty());
+}
+
+#[test]
+fn manager_browses_merged_presets_without_creating_a_workload() {
+    let lab = Lab::new();
+    lab.checkout();
+    let log = terminal(
+        &lab,
+        &[],
+        &[
+            ("Chaos", b"\t\t"),
+            ("Browse", b"\r"),
+            ("Select", b"\r"),
+            ("checkout", b"\r"),
+            ("STC", b"stc\r"),
+            ("book.epd", b"\x1b"),
+            ("STC", b"\x1b"),
+            ("Browse", b"q"),
+        ],
+    );
+    assert!(log.contains("8.0+0.08"));
+    assert!(lab.writes().is_empty());
+}
+
+#[test]
 fn manager_offline_server_recovers_without_losing_the_session() {
     let lab = Lab::new();
     lab.state.lock().unwrap().index_failures = 1;
     let log = terminal(&lab, &[], &[("Offline", b"r"), ("Chaos", b"q")]);
     assert!(log.contains("connected"));
+    assert!(lab.writes().is_empty());
+}
+
+#[test]
+fn manager_retries_a_private_server_outage_without_asking_for_a_new_password() {
+    let lab = Lab::new();
+    lab.configure("[display]\nrefresh_interval=1");
+    {
+        let mut state = lab.state.lock().unwrap();
+        state.private = true;
+        state.login_unavailable = true;
+    }
+    let log = terminal(&lab, &[], &[("Offline", b""), ("Chaos", b"q")]);
+    assert!(!log.contains("Login required"));
     assert!(lab.writes().is_empty());
 }
 

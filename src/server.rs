@@ -112,7 +112,7 @@ pub fn setup(
     screen: &mut Screen,
     cfg: &mut Config,
     existing: Option<&str>,
-    env_profile: Option<&str>,
+    use_env: bool,
 ) -> Result<Option<String>> {
     let (name, url, current) = if let Some(name) = existing {
         let p = cfg.servers.get(name).context("Unknown server")?;
@@ -137,7 +137,6 @@ pub fn setup(
         return Ok(None);
     };
     config::valid_name(&username)?;
-    let use_env = cfg.servers.is_empty() || existing.is_some_and(|n| Some(n) == env_profile);
     let p = profile(cfg, &name, url, username, requires_login);
     let password = if use_env && std::env::var_os("OPENBENCH_PASSWORD").is_some() {
         p.enter_password(false)?
