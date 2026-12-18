@@ -68,6 +68,18 @@ fn row(id: u64) -> Summary {
     }
 }
 
+fn datagen_row(id: u64, games: u64, target: u64) -> Summary {
+    Summary {
+        test_mode: "DATAGEN".into(),
+        games: Some(games),
+        max_games: Some(target),
+        elo: None,
+        llr: None,
+        tri: None,
+        ..row(id)
+    }
+}
+
 fn render(w: &mut Watch<'_>, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let now = w.last_update + Duration::from_secs(2);
@@ -235,13 +247,7 @@ fn datagen_tracks_progress_and_speed_without_index_wdl() {
     w.kind = Kind::DataGen;
     let target = 10_000_000;
     for i in 0..2 {
-        let mut t = row(1842);
-        t.test_mode = "DATAGEN".into();
-        t.games = Some(4_289_324 + i * 100);
-        t.max_games = Some(target);
-        t.elo = None;
-        t.llr = None;
-        t.tri = None;
+        let t = datagen_row(1842, 4_289_324 + i * 100, target);
         w.update(Snapshot::List(vec![t]), start + DELAY * i as u32, DELAY);
     }
     let now = start + DELAY * 2;
@@ -287,6 +293,59 @@ fn datagen_tracks_progress_and_speed_without_index_wdl() {
             }
         }
         w.key(KeyCode::Char('g').into(), now);
+    }
+}
+
+#[test]
+fn datagen_smooths_speed_graph_and_eta_but_keeps_game_counts_exact() {
+    let start = Instant::now();
+    let mut w = watch(start);
+    w.kind = Kind::DataGen;
+    let mut t = sample();
+    t.test_mode = "DATAGEN".into();
+    t.max_games = 15_000;
+    let interval = Duration::from_secs(30);
+    // A steady 10 games/s, followed by one batch at 50 games/s.
+    for (i, games) in [0, 300, 1800].into_iter().enumerate() {
+        let data = datagen_row(t.id, games, t.max_games);
+        w.update(
+            Snapshot::List(vec![data]),
+            start + interval * i as u32,
+            interval,
+        );
+    }
+    let history = &w.histories[&t.id];
+    let json = w.rows[0].generation_json(history).unwrap();
+    assert_eq!(json["games_per_hour"], 108_000.);
+    assert_eq!(json["eta_seconds"], 440);
+    assert_eq!(json["games"], 1800);
+    assert_eq!(json["progress_percent"], 12.);
+    let list = render(&mut w, 108, 30);
+    for expected in [
+        "108,000 games/hour",
+        "ETA ~7m 20s",
+        "+1,500 games since refresh",
+    ] {
+        assert!(list.contains(expected), "{expected} missing from {list}");
+    }
+
+    // Switching from the queue to inspection must preserve the same estimate.
+    let now = start + interval * 3;
+    w.key(KeyCode::Enter.into(), now);
+    t.games = 1800;
+    w.update(Snapshot::Test(Box::new(t)), now, interval);
+    let detail = render(&mut w, 108, 30);
+    for expected in [
+        "54,000 games/hour",
+        "ETA ~14m 40s",
+        "+0 games since refresh",
+        "1,800 / 15,000 games",
+        "116,640", // graph peak of 108,000 plus 8% padding
+    ] {
+        assert!(
+            detail.contains(expected),
+            "{expected} missing from {detail}"
+        );
     }
 }
 

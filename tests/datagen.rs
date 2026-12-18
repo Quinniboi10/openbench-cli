@@ -356,7 +356,7 @@ fn datagen_json_watch_ends_when_the_target_is_reached() {
         lab.error(&["datagen", "status", "4", "--watch", "--headless"])
             .contains("--json")
     );
-    lab.state.lock().unwrap().finish_datagen = Some(2);
+    lab.state.lock().unwrap().finish_datagen = Some(3);
     let (out, err) = lab.ok(&[
         "--headless",
         "datagen",
@@ -372,16 +372,20 @@ fn datagen_json_watch_ends_when_the_target_is_reached() {
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
-    assert_eq!(updates.len(), 2);
+    assert_eq!(updates.len(), 3);
     assert_eq!(updates[0]["state"], "Running");
     assert_eq!(updates[0]["progress_percent"], 60.);
     assert!(updates[0]["games_per_hour"].is_null());
-    assert_eq!(updates[1]["state"], "Completed");
-    assert_eq!(updates[1]["progress_percent"], 100.);
-    assert!(updates[1]["games_per_hour"].as_f64().unwrap() > 0.);
+    assert_eq!(updates[1]["games_per_hour"], 0.);
     assert!(updates[1]["eta_seconds"].is_null());
-    assert_eq!(updates[1]["games"], 22);
-    assert_eq!(updates[1]["max_games"], 20);
+    assert_eq!(updates[2]["state"], "Completed");
+    assert_eq!(updates[2]["progress_percent"], 100.);
+    // After an idle poll, a single 10-game batch should not produce a spike.
+    let hourly = updates[2]["games_per_hour"].as_f64().unwrap();
+    assert!(hourly > 0. && hourly < 1_000., "{hourly}");
+    assert!(updates[2]["eta_seconds"].is_null());
+    assert_eq!(updates[2]["games"], 22);
+    assert_eq!(updates[2]["max_games"], 20);
     assert!(lab.writes().is_empty());
 }
 

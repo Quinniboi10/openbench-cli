@@ -193,8 +193,15 @@ workers generate the starting positions and play the games.
   `genfens = "depth 6"`. Use `--headless` for unattended runs.
 
 The dashboard shows generated games, target, workers, threads and estimated
-MNPS. Speed and ETA need at least two readings. Press `g` to switch between
-games per hour and total games. For scripts, use
+MNPS. Press `g` to switch between games per hour and total games.
+
+The speed graph, games per hour and ETA share an exponential moving average
+of the rolling game rate with a 30-second half-life. It starts after two
+readings and uses elapsed time between updates. After two minutes without
+new games, speed drops to zero and the ETA clears. Total games and games
+since refresh always use exact counts.
+
+For scripts, use
 `openbench datagen status 9501 --watch --json`. Each reading includes
 `progress_percent`, `games_per_hour` and `eta_seconds`. Unavailable estimates
 are `null`.

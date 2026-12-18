@@ -3,10 +3,11 @@
 use super::{Summary, Test};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const LIMIT: usize = 120;
+const DATAGEN_HALF_LIFE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub(super) struct Sample {
@@ -21,6 +22,7 @@ pub(super) struct Sample {
 #[derive(Default)]
 pub(super) struct History {
     pub points: VecDeque<Sample>,
+    last_progress: Option<Instant>,
 }
 
 pub(super) fn observe_rows(
@@ -45,7 +47,14 @@ impl Sample {
 impl History {
     fn observe_row(&mut self, row: &Summary, at: Instant) {
         if let Some(games) = row.games {
-            self.record(at, games, row.elo, row.llr, row.tri.unwrap_or_default());
+            self.record(
+                at,
+                &row.test_mode,
+                games,
+                row.elo,
+                row.llr,
+                row.tri.unwrap_or_default(),
+            );
         } else {
             self.points.clear();
         }
@@ -56,13 +65,14 @@ impl History {
             self.points.clear();
         } else {
             let llr = (test.test_mode == "SPRT").then_some(test.currentllr);
-            self.record(at, test.games, test.elo(), llr, test.tri);
+            self.record(at, &test.test_mode, test.games, test.elo(), llr, test.tri);
         }
     }
 
     fn record(
         &mut self,
         at: Instant,
+        mode: &str,
         games: u64,
         elo: Option<f64>,
         llr: Option<f64>,
@@ -77,7 +87,7 @@ impl History {
         }
         // Average over the most recent 30 seconds, or one polling interval
         // when it is longer. Avoid unstable estimates on immediate key repeats.
-        let rate = self
+        let mut rate = self
             .points
             .iter()
             .find(|p| at.duration_since(p.at).as_secs_f64() <= 30.0)
@@ -86,6 +96,9 @@ impl History {
                 let elapsed = at.duration_since(p.at).as_secs_f64();
                 (elapsed >= 0.5).then(|| (games - p.games) as f64 / elapsed)
             });
+        if mode == "DATAGEN" {
+            rate = self.datagen_rate(at, games, rate);
+        }
         self.points.push_back(Sample {
             at,
             games,
@@ -94,6 +107,29 @@ impl History {
             tri,
             rate,
         });
+    }
+
+    fn datagen_rate(&mut self, at: Instant, games: u64, rate: Option<f64>) -> Option<f64> {
+        let last = self.points.back();
+        if last.is_none_or(|p| p.games != games) {
+            self.last_progress = Some(at);
+        } else if self
+            .last_progress
+            .is_some_and(|t| at.duration_since(t) >= DATAGEN_HALF_LIFE * 4)
+        {
+            // An exponential tail would otherwise give stalled jobs an ever-growing ETA.
+            return Some(0.);
+        }
+
+        // Workers report in batches. Seed from the first usable rate, then
+        // weight readings by elapsed time so manual refreshes don't accelerate the EMA.
+        let last = last?;
+        let Some(previous) = last.rate else {
+            return rate;
+        };
+        let elapsed = at.duration_since(last.at).as_secs_f64();
+        let alpha = 1.0 - (-elapsed / DATAGEN_HALF_LIFE.as_secs_f64()).exp2();
+        Some(previous + alpha * (rate.unwrap_or(previous) - previous))
     }
 
     pub fn rate(&self) -> Option<f64> {
@@ -121,27 +157,54 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn rolling_rate_uses_real_intervals_and_survives_idle_polls() {
         let mut h = History::default();
         let start = Instant::now();
         let at = |t| start + Duration::from_secs(t);
-        h.record(at(0), 8, None, Some(-1.), [0; 3]);
+        h.record(at(0), "SPRT", 8, None, Some(-1.), [0; 3]);
         assert_eq!(h.added(), None);
         assert_eq!(h.eta(10), None);
-        h.record(at(4), 16, None, Some(1.), [0; 3]);
-        h.record(at(10), 20, None, Some(0.), [0; 3]);
+        h.record(at(4), "SPRT", 16, None, Some(1.), [0; 3]);
+        h.record(at(10), "SPRT", 20, None, Some(0.), [0; 3]);
         assert_eq!(h.rate(), Some(1.2));
         assert_eq!(h.eta(10), Some(9));
         assert_eq!(h.added(), Some(4));
-        h.record(at(41), 20, None, Some(0.), [0; 3]);
+        h.record(at(41), "SPRT", 20, None, Some(0.), [0; 3]);
         assert_eq!(h.rate(), Some(0.));
         assert_eq!(h.eta(10), None);
-        h.record(at(75), 88, None, Some(0.), [0; 3]);
+        h.record(at(75), "SPRT", 88, None, Some(0.), [0; 3]);
         assert_eq!(h.rate(), Some(2.));
         assert_eq!(h.eta(0), None);
+    }
+
+    #[test]
+    fn datagen_decay_depends_on_elapsed_time_and_expires_when_idle() {
+        let start = Instant::now();
+        let at = |t| start + Duration::from_secs(t);
+        for polls in [&[90][..], &[60, 90], &[60, 61, 64, 74, 90]] {
+            let mut h = History::default();
+            h.record(at(0), "DATAGEN", 0, None, None, [0; 3]);
+            assert_eq!(h.hourly(), None);
+            h.record(at(30), "DATAGEN", 240, None, None, [0; 3]);
+            assert_eq!(h.rate(), Some(8.));
+            for &t in polls {
+                h.record(at(t), "DATAGEN", 240, None, None, [0; 3]);
+            }
+            assert!((h.rate().unwrap() - 2.).abs() < 1e-12);
+            h.record(at(150), "DATAGEN", 240, None, None, [0; 3]);
+            assert_eq!(h.rate(), Some(0.));
+            assert_eq!(h.eta(100), None);
+            h.record(at(180), "DATAGEN", 480, None, None, [0; 3]);
+            assert_eq!(h.rate(), Some(4.));
+
+            h.record(at(190), "DATAGEN", 1, None, None, [0; 3]);
+            assert_eq!(h.rate(), None);
+            assert_eq!(h.added(), None);
+            h.record(at(200), "DATAGEN", 21, None, None, [0; 3]);
+            assert_eq!(h.rate(), Some(2.));
+        }
     }
 
     #[test]
@@ -149,11 +212,11 @@ mod tests {
         let mut h = History::default();
         let now = Instant::now();
         for n in 1..=200 {
-            h.record(now, n, Some(1.), None, [0; 3]);
+            h.record(now, "GAMES", n, Some(1.), None, [0; 3]);
         }
         assert_eq!(h.points.len(), LIMIT);
         assert_eq!(h.rate(), None);
-        h.record(now, 1, Some(-1.), None, [0; 3]);
+        h.record(now, "GAMES", 1, Some(-1.), None, [0; 3]);
         assert_eq!(h.points.len(), 1);
         assert_eq!(h.added(), None);
     }
